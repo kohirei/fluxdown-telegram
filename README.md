@@ -1,6 +1,6 @@
 # Telegram 媒体下载器（FluxDown 插件）
 
-> 版本：1.0.0 · 插件标识：`local@telegram-media` · 许可证：GPL-3.0-only
+> 版本：1.0.0 · 插件标识：`kohirei@telegram-media` · 许可证：GPL-3.0-only
 
 本 README 面向使用者和贡献者，说明插件的作用、安装与登录流程、代理与缓存策略、从源码构建的方法，以及整体架构图。面向 AI 助手/开发者的工程约定、校验边界和测试清单见 [AGENTS.md](AGENTS.md)。
 
@@ -91,6 +91,7 @@ flowchart LR
 ├─ ui/relay.js                   # GPUI 桌面视图：登录、任务、代理、缓存清理
 ├─ native/                       # Rust 服务源码与 Cargo 锁定文件
 ├─ icons/telegram.svg            # 视图图标
+├─ .github/workflows/build.yml   # GitHub Actions 自动编译与 Release 发布
 ├─ AGENTS.md                     # 面向 AI 助手/开发者的工程指南
 ├─ README.md                     # 本文件：作用、使用、架构与构建说明
 └─ LICENSE                       # GPL-3.0 许可证
@@ -118,7 +119,7 @@ flowchart LR
 
 - **退出登录** 会撤销 Rust 会话。较早的 Telethon 会话需在 Telegram 的“设备”页面单独撤销。
 - **重置本地登录状态** 需要确认，只删除本机登录文件，之后需重新扫码；它不会撤销 Telegram 服务端设备。
-- 升级时保持插件标识 `local@telegram-media` 不变，并在活动传输结束后原地升级。桌面视图打开时会通过 FluxDown 代理验证已保存会话；连接失败不会破坏本地会话。
+- 升级时保持插件标识 `kohirei@telegram-media` 不变，并在活动传输结束后原地升级。桌面视图打开时会通过 FluxDown 代理验证已保存会话；连接失败不会破坏本地会话。
 - 会话文件（`account-rust.json`）、DC 授权池（`dc-pool.json`）、peer 缓存与中继状态位于插件数据目录的 `telegram-relay/`（无数据目录时为 `~/.flux-telegram-relay`），请勿分享或提交。
 
 ## 代理规则
@@ -152,7 +153,7 @@ flowchart LR
 1. `cargo test --locked --release --manifest-path native/Cargo.toml --target-dir native/target`
 2. `cargo build --locked --release ...`
 3. 复制 `native/target/release/telegram-core.exe` 到 `bin/telegram-core.exe`
-4. `npx fluxdown-plugin-sdk pack`（重新生成 `dist/` 与根目录 `.fxplug`）
+4. `npx fluxdown-plugin-sdk pack`（重新生成 `dist/` 与根目录 `kohirei@telegram-media-<version>.fxplug`）
 5. `npx fluxdown-plugin-sdk validate`
 
 若 PATH 中没有 `cargo.exe`，脚本会回退到仓库内 `.build/` 的便携 Rust 工具链。常用单项命令：
@@ -165,6 +166,14 @@ npx fluxdown-plugin-sdk dev   # 需先构建匹配的 bin/telegram-core.exe
 ```
 
 修改源码后请编辑根目录文件并重新打包，不要直接编辑 `dist/`。版本号位于 `manifest.json`、`native/Cargo.toml` 与 `native/Cargo.lock` 的 `telegram-core` 条目，三处必须保持一致，否则 `--locked` 构建失败。
+
+## 持续集成与发布
+
+仓库包含 GitHub Actions 工作流 `.github/workflows/build.yml`：
+
+- 推送到 `main`、提交 Pull Request 或手动触发时，在 `windows-latest` 上运行 Rust 测试、构建 helper、打包并校验插件，上传 `fluxdown-plugin` 构建产物（`*.fxplug`）。
+- 推送 `v*` 标签（例如 `v1.0.0`）时，额外创建或更新对应 GitHub Release 并上传 `.fxplug` 成果文件。
+- 发布新版本时同步更新 `manifest.json`、`native/Cargo.toml`、`native/Cargo.lock` 的版本号，提交推送后推送同名标签即可。
 
 ## 测试与验证
 

@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A JavaScript FluxDown plugin (`local@telegram-media`, version `1.0.0`, UI name **Telegram 媒体下载器**) adds download controls to Telegram Web (WebA/WebK, stories, pinned media, 5 UI languages). FluxDown downloads direct media URLs itself. For virtual, blob, restricted or page-only media, an independently authorized desktop Telegram client (`native/telegram-core.exe`) streams media to a loopback HTTP relay that FluxDown reads with HTTP range requests.
+A JavaScript FluxDown plugin (`kohirei@telegram-media`, version `1.0.0`, UI name **Telegram 媒体下载器**) adds download controls to Telegram Web (WebA/WebK, stories, pinned media, 5 UI languages). FluxDown downloads direct media URLs itself. For virtual, blob, restricted or page-only media, an independently authorized desktop Telegram client (`native/telegram-core.exe`) streams media to a loopback HTTP relay that FluxDown reads with HTTP range requests.
 
 Derived from Nestor Qin's Telegram Media Downloader 2.0; preserve attribution headers and GPL-3.0 `LICENSE`. `README.md` is the user-facing overview (purpose, install/login/proxy usage, architecture diagram); keep it in sync when behavior or architecture changes. This file is the engineering/AI-assistant guide.
 
@@ -21,6 +21,7 @@ Derived from Nestor Qin's Telegram Media Downloader 2.0; preserve attribution he
 - `ui/` — `relay.js` GPUI desktop view: helper staging/process lifecycle, receiver sync, login, proxy route, cache cleanup and logs.
 - `native/` — Rust sources, `Cargo.toml` and locked `Cargo.lock`. `bin/telegram-core.exe` is a build output.
 - `icons/` — view icon. `dist/` — generated plugin tree (edit root sources only).
+- `.github/workflows/build.yml` — GitHub Actions CI: Windows test/build/pack/validate, `.fxplug` artifact upload and tag-triggered release publishing.
 - `.build/` — optional vendored Rust toolchain fallback used by `build.ps1` (gitignored).
 - `README.md` — user-facing documentation; `AGENTS.md` — engineering guide; `LICENSE` — GPL-3.0.
 
@@ -32,7 +33,7 @@ Build on Windows x64 with stable Rust (edition 2024, MSVC + Visual Studio C++ bu
 .\build.ps1
 ```
 
-`build.ps1` runs `cargo test --locked --release`, builds the release helper, copies it to `bin/telegram-core.exe`, then runs `npx fluxdown-plugin-sdk pack` (recreates `dist/` and `local@telegram-media-<version>.fxplug`) and `validate`. It prefers PATH `cargo.exe` and falls back to `.build/cargo/bin/cargo.exe` with vendored `CARGO_HOME`/`RUSTUP_HOME`.
+`build.ps1` runs `cargo test --locked --release`, builds the release helper, copies it to `bin/telegram-core.exe`, then runs `npx fluxdown-plugin-sdk pack` (recreates `dist/` and `kohirei@telegram-media-<version>.fxplug`) and `validate`. It prefers PATH `cargo.exe` and falls back to `.build/cargo/bin/cargo.exe` with vendored `CARGO_HOME`/`RUSTUP_HOME`.
 
 ```powershell
 cargo test --locked --manifest-path native/Cargo.toml
@@ -41,7 +42,7 @@ node --check main.js; node --check resolve.js
 npx fluxdown-plugin-sdk dev   # only after building a matching bin/telegram-core.exe
 ```
 
-Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` entry of `native/Cargo.lock`; keep all three aligned or `--locked` fails. Current version: `1.0.0`. Do not change `identity` (`local@telegram-media`) when bumping versions—it is required for in-place upgrades. Keep `fluxdown-plugin.config.json` in sync when adding, renaming or removing packaged files (all `native/src/*.rs`, page/UI scripts, icon, `LICENSE`, `bin/telegram-core.exe`).
+Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` entry of `native/Cargo.lock`; keep all three aligned or `--locked` fails. Current version: `1.0.0`. Do not change `identity` (`kohirei@telegram-media`) when bumping versions—it is required for in-place upgrades. Keep `fluxdown-plugin.config.json` in sync when adding, renaming or removing packaged files (all `native/src/*.rs`, page/UI scripts, icon, `LICENSE`, `bin/telegram-core.exe`).
 
 ## Code Conventions & Common Patterns
 
@@ -61,7 +62,7 @@ Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` en
 - `ui/relay.js` — desktop view, helper staging/spawn, login UI, cache cleanup, proxy route selection.
 - `native/src/main.rs` — stdio loop, task lifecycle, chunk download/hedging; `relay.rs` — loopback HTTP relay and sparse cache; `account.rs` — session, QR login, DC pool; `lookup.rs` — locator/message lookup and media validation; `proxy.rs` — proxy transport/adapter; `chunks.rs` — chunk planning and demand; `pacing.rs` — flood-wait budgets/cooldowns; `errors.rs` — RPC error classification/translation.
 - `README.md` — user-facing purpose, features, install/login/proxy/build instructions and architecture diagram; update with behavior or architecture changes.
-- `LICENSE` — GPL-3.0, required in shipped assets; `build.ps1` — build/test/package pipeline.
+- `LICENSE` — GPL-3.0, required in shipped assets; `build.ps1` — build/test/package pipeline; `.github/workflows/build.yml` — CI build and release publishing (`v*` tags).
 
 ## Runtime/Tooling Preferences
 
@@ -80,6 +81,6 @@ Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` en
   - For streamed files, verify closing the page after handoff keeps the desktop download running; check completion, byte/range integrity, progress, cancel/retry cleanup, and relay inactive/restarted behavior.
   - Test ordinary channel/group media with saving restricted: even direct URLs with restriction markers must use desktop message lookup. Verify protected private chats, restricted stories and self-destructing media remain blocked.
   - Check chosen route, login, missing-message link prompt and logs in **Telegram 推流**; a failed proxy must never trigger a browser download.
-- **Release checklist:** bump version in all three files, run `cargo fmt` and `.\build.ps1`, install the `.fxplug` (or load the repo root as a dev plugin), approve permissions, enable page scripts and refresh Telegram. Remove old `.fxplug` archives and local build caches before publishing.
+- **Release checklist:** bump version in all three files, run `cargo fmt` and `.\build.ps1`, install the `.fxplug` (or load the repo root as a dev plugin), approve permissions, enable page scripts and refresh Telegram. Commit and push, then push a `v<version>` tag to trigger `.github/workflows/build.yml`, which rebuilds, validates and attaches `*.fxplug` to the GitHub Release. Remove old `.fxplug` archives and local build caches before publishing.
 
 Useful upstream references: [FluxDown plugin overview](https://fluxdown.com/docs/zh/plugins/overview/), [page scripts guide](https://fluxdown.com/docs/zh/plugins/page-scripts-guide/), [plugin SDK CLI](https://fluxdown.com/docs/zh/plugins/sdk/), and [original Telegram downloader](https://greasyfork.org/zh-CN/scripts/446342-telegram-media-downloader).

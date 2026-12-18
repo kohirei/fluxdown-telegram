@@ -16,9 +16,9 @@ try {
     if ($LASTEXITCODE) { throw 'Rust build failed.' }
     New-Item -ItemType Directory -Force bin | Out-Null
     Copy-Item "$target/release/telegram-core.exe" bin/telegram-core.exe -Force
-    npx.cmd fluxdown-plugin-sdk pack
+    npx.cmd --yes fluxdown-plugin-sdk pack
     if ($LASTEXITCODE) { throw 'Plugin packaging failed.' }
-    npx.cmd fluxdown-plugin-sdk validate
+    npx.cmd --yes fluxdown-plugin-sdk validate
     if ($LASTEXITCODE) { throw 'Plugin validation failed.' }
 } finally {
     $env:CARGO_HOME = $originalCargoHome
