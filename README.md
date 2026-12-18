@@ -21,7 +21,7 @@
 - 下载引擎按 HTTP Range 读取回环中继；Rust 服务通过最多 4 条独立授权的 MTProto 连接分块拉取，支持慢分块对冲、失败重试、断点续传缓存与按读取位置优先调度。
 - 代理遵循 FluxDown 对 `https://web.telegram.org/` 的出口规则：直连、HTTP CONNECT、SOCKS4、SOCKS5；不确定出口时直接报错，不静默回退。
 - 缓存跟随 FluxDown 默认下载目录（`.fluxdown-telegram-cache`），可在 **下载清理** 面板查看、清理未占用续传缓存和已结束记录。
-- 内置 Windows x64 Rust 可执行文件，无需额外安装解释器；会话和缓存位于插件数据目录，不写入安装目录。
+- 内置 Rust 可执行文件（Windows x64 / Linux x64），无需额外安装解释器；会话和缓存位于插件数据目录，不写入安装目录。
 
 ## 架构图
 
@@ -39,7 +39,7 @@ flowchart LR
         VIEW["ui/relay.js<br/>GPUI 视图 / 登录 / 代理 / 缓存清理"]
     end
 
-    subgraph NATIVE["native/telegram-core.exe（Rust）"]
+    subgraph NATIVE["native/telegram-core（Rust，Windows 为 .exe）"]
         CORE["main.rs<br/>任务调度 / 分块 / 对冲重试"]
         ACCOUNT["account.rs<br/>会话 / 登录 / DC 连接池"]
         LOOKUP["lookup.rs<br/>消息解析 / 媒体校验"]
@@ -71,7 +71,7 @@ flowchart LR
 
 1. **页面选择**：`page/pinned.js`（主世界）通过受限 DOM 事件提供 WebK 查看器/置顶媒体标识；`page/locator.js` 在隔离世界提取 `{peer, messageId, mediaId, kind, story}`，`page/telegram.js` 注入按钮并展示状态。
 2. **页面到插件**：页面只能调用 `main.js` 暴露的页面 RPC。`main.js` 校验调用方、Telegram 来源、URL、文件名、locator、key、大小和分段；只有桌面端能通过 `syncReceiver` 领取任务、通过 `updateMedia` 发布中继文件。
-3. **桌面到 Rust 服务**：`ui/relay.js` 将 `bin/telegram-core.exe` 暂存到插件数据目录（`telegram-relay/`）后启动，以换行分隔 JSON 通信；每秒心跳同步任务并领取队列。
+3. **桌面到 Rust 服务**：`ui/relay.js` 按平台选择 `bin/telegram-core.exe`（Windows）或 `bin/telegram-core`（Linux），暂存到插件数据目录（`telegram-relay/`）并在 Unix 上设置可执行权限后启动，以换行分隔 JSON 通信；每秒心跳同步任务并领取队列。
 4. **拉取与中继**：Rust 服务登录 Telegram，解析消息并校验媒体权限，将分块写入 `<save_dir>/.fluxdown-telegram-cache/` 的稀疏缓存，同时通过 `127.0.0.1` 的回环 HTTP 中继提供 `GET`/`HEAD` Range 读取。
 5. **FluxDown 落盘**：`main.js` 用 `updateMedia` 创建形如 `http://127.0.0.1:<port>/media/<48hex>#flux-telegram=<size>` 的任务；`resolve.js` 只识别该格式，去掉 fragment 后交给 FluxDown 引擎按 1 MiB 窗口读取并写入最终文件。
 
@@ -84,6 +84,7 @@ flowchart LR
 ├─ resolve.js                    # 回环中继 URL resolver
 ├─ fluxdown-plugin.config.json   # 显式打包资源清单
 ├─ build.ps1                     # Windows 构建/测试/打包脚本
+├─ build.sh                      # Linux 构建/测试/打包脚本
 ├─ page/                         # Telegram Web 页面脚本
 │  ├─ pinned.js                  # 主世界 WebK 媒体桥
 │  ├─ locator.js                 # 隔离世界媒体标识提取
@@ -101,9 +102,9 @@ flowchart LR
 
 ## 环境要求
 
-- Windows x64。
+- Windows x64 或 Linux x64。
 - FluxDown 桌面端（提供 `flux`、GPUI 与插件 SDK）。
-- 构建源码需要：稳定版 Rust（edition 2024，MSVC 工具链）、Visual Studio C++ 生成工具、Node.js 20+。
+- 构建源码需要：稳定版 Rust（edition 2024）、Node.js 20+；Windows 需 MSVC 工具链与 Visual Studio C++ 生成工具，Linux 需 C 编译器/链接器。
 - 首次登录需要自己的 Telegram API ID 与 API Hash（在 [my.telegram.org/apps](https://my.telegram.org/apps) 申请）。
 - 浏览器需支持并启用 FluxDown 页面脚本。
 
@@ -142,37 +143,44 @@ flowchart LR
 
 ## 从源码构建
 
-在 PowerShell 中从仓库根目录运行：
+支持 Windows x64 与 Linux x64。**Linux（默认 CI 平台）**：
+
+```bash
+bash ./build.sh
+```
+
+**Windows（PowerShell）**：
 
 ```powershell
 .\build.ps1
 ```
 
-脚本会依次执行：
+两个脚本都会依次执行：
 
 1. `cargo test --locked --release --manifest-path native/Cargo.toml --target-dir native/target`
 2. `cargo build --locked --release ...`
-3. 复制 `native/target/release/telegram-core.exe` 到 `bin/telegram-core.exe`
-4. `npx fluxdown-plugin-sdk pack`（重新生成 `dist/` 与根目录 `kohirei@telegram-media-<version>.fxplug`）
-5. `npx fluxdown-plugin-sdk validate`
+3. 复制 Rust 可执行文件到 `bin/`：Linux 为 `bin/telegram-core`，Windows 为 `bin/telegram-core.exe`
+4. `npx --yes fluxdown-plugin-sdk pack`（重新生成 `dist/` 与根目录 `kohirei@telegram-media-<version>.fxplug`）
+5. `npx --yes fluxdown-plugin-sdk validate`
 
-若 PATH 中没有 `cargo.exe`，脚本会回退到仓库内 `.build/` 的便携 Rust 工具链。常用单项命令：
+Windows 下若 PATH 中没有 `cargo.exe`，`build.ps1` 会回退到仓库内 `.build/` 的便携 Rust 工具链。常用单项命令：
 
-```powershell
+```bash
 cargo test --locked --manifest-path native/Cargo.toml
 cargo fmt --manifest-path native/Cargo.toml
 node --check main.js; node --check resolve.js
-npx fluxdown-plugin-sdk dev   # 需先构建匹配的 bin/telegram-core.exe
+npx fluxdown-plugin-sdk dev   # 需先构建匹配的 bin/telegram-core 或 bin/telegram-core.exe
 ```
 
-修改源码后请编辑根目录文件并重新打包，不要直接编辑 `dist/`。版本号位于 `manifest.json`、`native/Cargo.toml` 与 `native/Cargo.lock` 的 `telegram-core` 条目，三处必须保持一致，否则 `--locked` 构建失败。
+修改源码后请编辑根目录文件并重新打包，不要直接编辑 `dist/`。桌面视图按 `process.platform` 选择 `bin/telegram-core.exe`（Windows）或 `bin/telegram-core`（Linux），暂存到数据目录并在 Unix 上设置可执行权限。版本号位于 `manifest.json`、`native/Cargo.toml` 与 `native/Cargo.lock` 的 `telegram-core` 条目，三处必须保持一致，否则 `--locked` 构建失败。
 
 ## 持续集成与发布
 
 仓库包含 GitHub Actions 工作流 `.github/workflows/build.yml`：
 
-- 推送到 `main`、提交 Pull Request 或手动触发时，在 `windows-latest` 上运行 Rust 测试、构建 helper、打包并校验插件，上传 `fluxdown-plugin` 构建产物（`*.fxplug`）。
+- 推送到 `main`、提交 Pull Request 或手动触发时，默认在 `ubuntu-latest` 上运行 `bash ./build.sh`：Rust 测试、构建 Linux helper、打包并校验插件，上传 `fluxdown-plugin` 构建产物（`*.fxplug`）。
 - 推送 `v*` 标签（例如 `v1.0.0`）时，额外创建或更新对应 GitHub Release 并上传 `.fxplug` 成果文件。
+- Windows 构建仍可通过本地 `.\build.ps1` 完成；CI 默认平台为 Linux。
 - 发布新版本时同步更新 `manifest.json`、`native/Cargo.toml`、`native/Cargo.lock` 的版本号，提交推送后推送同名标签即可。
 
 ## 测试与验证

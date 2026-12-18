@@ -9,6 +9,10 @@ import { join, dirname } from "path";
 import { homedir } from "os";
 
 const RELAY_PORT = 47836;
+const WINDOWS = process.platform === "win32";
+const HELPER_NAME = WINDOWS ? "telegram-core.exe" : "telegram-core";
+const PLATFORM_LABEL = { win32: "Windows", linux: "Linux", darwin: "macOS" }[process.platform] || process.platform;
+const ARCH_LABEL = { x64: "x64", arm64: "arm64", ia32: "x86" }[process.arch] || process.arch;
 
 // GPUI's Label overrides inherited ink, but only Label exposes static text to
 // Windows readers. Keep its accessible value out of layout and paint text once.
@@ -131,20 +135,21 @@ function formatBytes(bytes) {
 function helperPath() {
   const url = String(import.meta.url || "");
   if (!/^file:\/\//i.test(url)) throw new Error("无法定位插件安装目录，请从本地目录安装插件。");
-  const script = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, "");
-  return join(dirname(dirname(script)), "bin", "telegram-core.exe");
+  const raw = decodeURIComponent(new URL(url).pathname);
+  const script = WINDOWS ? raw.replace(/^\/+/, "") : raw;
+  return join(dirname(dirname(script)), "bin", HELPER_NAME);
 }
 
-const STAGED_BINARY = /^telegram-core-[a-f0-9]{16}\.exe$/;
+const STAGED_BINARY = new RegExp(`^telegram-core-[a-f0-9]{16}${WINDOWS ? "\\.exe" : ""}$`);
 
 // Run the receiver from the data directory so uninstalling or updating the
 // plugin can remove the package folder while the service is still running.
-// Windows locks a running executable; the host uninstalls files before it
-// releases the desktop view that owns the child process.
+// Windows locks a running executable; Unix archives do not preserve modes,
+// so the staged copy is marked executable before launch.
 async function stageHelper(source, workDir) {
   const bytes = await readFile(source);
   const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
-  const name = `telegram-core-${digest}.exe`;
+  const name = `telegram-core-${digest}${WINDOWS ? ".exe" : ""}`;
   const target = join(workDir, name);
   if (!(await exists(target))) {
     const temp = `${target}.${Date.now().toString(36)}.tmp`;
@@ -155,6 +160,10 @@ async function stageHelper(source, workDir) {
       await unlink(temp).catch(() => {});
       if (!(await exists(target))) throw error;
     }
+  }
+  if (!WINDOWS) {
+    const result = await process.run("chmod", ["755", target]);
+    if (result.code !== 0) throw new Error(`无法设置内置服务执行权限：${(result.stderr || result.stdout).trim() || result.code}`);
   }
   // Copies held by an exiting process cannot be removed yet; try again next start.
   try {
@@ -191,7 +200,7 @@ export default class TelegramRelayView extends View {
     this.status = "starting";
     this.port = 0;
     this.fallback = false;
-    this.runtime = "Rust · Windows x64";
+    this.runtime = `Rust · ${PLATFORM_LABEL} ${ARCH_LABEL}`;
     this.error = "";
     this.workDir = "";
     this.child = null;
@@ -647,7 +656,7 @@ export default class TelegramRelayView extends View {
     this.cx.spawn(async cx => {
       try {
         const source = helperPath();
-        if (!(await exists(source))) throw new Error("安装包缺少 bin/telegram-core.exe，请重新安装完整插件。");
+        if (!(await exists(source))) throw new Error(`安装包缺少 bin/${HELPER_NAME}，请重新安装完整插件。`);
         this.workDir = process.dataDir ? join(process.dataDir, "telegram-relay") : join(homedir(), ".flux-telegram-relay");
         await mkdir(this.workDir, { recursive: true });
         if (gen !== this.generation) return;

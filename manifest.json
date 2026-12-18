@@ -2,7 +2,7 @@
   "identity": "kohirei@telegram-media",
   "name": "Telegram 媒体下载器",
   "version": "1.0.0",
-  "description": "使用 FluxDown 桌面代理与下载线程设置推流 Telegram 媒体。缓存跟随默认下载目录，支持查看和清理。内置 Windows x64 Rust 服务，首次登录需填写 Telegram API ID 和 API Hash 并扫码授权。",
+  "description": "使用 FluxDown 桌面代理与下载线程设置推流 Telegram 媒体。缓存跟随默认下载目录，支持查看和清理。内置 Windows/Linux Rust 服务，首次登录需填写 Telegram API ID 和 API Hash 并扫码授权。",
   "main": { "entry": "main.js", "events": ["onCancel", "onDone"] },
   "resolvers": [
     {
