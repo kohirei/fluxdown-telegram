@@ -1,0 +1,85 @@
+# Repository Guidelines
+
+## Project Overview
+
+A JavaScript FluxDown plugin (`local@telegram-media`, version `1.0.0`, UI name **Telegram 媒体下载器**) adds download controls to Telegram Web (WebA/WebK, stories, pinned media, 5 UI languages). FluxDown downloads direct media URLs itself. For virtual, blob, restricted or page-only media, an independently authorized desktop Telegram client (`native/telegram-core.exe`) streams media to a loopback HTTP relay that FluxDown reads with HTTP range requests.
+
+Derived from Nestor Qin's Telegram Media Downloader 2.0; preserve attribution headers and GPL-3.0 `LICENSE`. `README.md` is the user-facing overview (purpose, install/login/proxy usage, architecture diagram); keep it in sync when behavior or architecture changes. This file is the engineering/AI-assistant guide.
+
+## Architecture & Data Flow
+
+1. **Page layer.** `page/pinned.js` runs in Telegram's main world and answers bounded DOM events (`flux-telegram:read-viewer`, `flux-telegram:read-pinned`) with stable media identifiers. Isolated `page/locator.js` and `page/telegram.js` read viewer, story, pinned and chat media on trusted clicks; only `{peer, messageId, mediaId, kind, story}` locators cross the page bridge—never virtual URLs. Keep media IDs as decimal strings.
+2. **Plugin coordinator (`main.js`).** Authorization boundary and job state machine. Page RPCs (`createMediaTask`, `queueMedia`, `mediaStatus`, `stopMedia`, `retryMedia`) verify `ctx.caller === "page"` and Telegram origins, then revalidate URLs, filenames, locators, keys, sizes and segments. Desktop RPCs (`syncReceiver`, `updateMedia`) require an active receiver lease (1 s heartbeat, 15 s expiry) and matching port; only the desktop may publish relay keys. `main.js` calls `flux.tasks.create`, tracks `onCancel`/`onDone`, and queues locators for the desktop view (max 2 concurrent transfers).
+3. **Desktop view (`ui/relay.js`).** GPUI ES module. Before each operation it calls `daemon.config.proxyRoute` for `https://web.telegram.org/`; it stages the packaged Rust executable into the plugin data directory as `telegram-core-<sha256[0..16]>.exe` (never runs it from the install folder, which Windows locks), spawns it with newline-delimited JSON over stdio, syncs jobs every second, and hosts login prompts, logs and cache cleanup. Session material, QR codes, media bytes and proxy endpoints must stay out of page RPCs.
+4. **Rust helper (`native/`).** `main.rs` dispatches stdio commands, waits for FluxDown to accept a task, then fetches sequential 512 KiB chunks across up to four independently authorized MTProto connections to the media DC (pool cached in `dc-pool.json`), hedging slow chunks (2.2 s delay, 10 s attempt timeout, 5 retries) and prioritizing chunks at active HTTP range reader positions (`chunks::Demand`). `relay.rs` serves `GET`/`HEAD` ranges on `127.0.0.1` (ports `47836..=47846`, else ephemeral), backed by sparse resumable partials in `<save_dir>/.fluxdown-telegram-cache/`. A process exit ends the receiver lease; relay keys rotate on retry/resume.
+5. **Resolver (`resolve.js`).** Matches only `http://127.0.0.1:<port>/media/<48 hex>#flux-telegram=<size>`, strips the fragment before HTTP, and returns `ephemeral`, `totalBytes`, `rangeSupported` and `request.maxRangeBytes = 1 MiB` (keep in sync with the relay range window). Never rewrite a remote URL. `main.js` rejects direct task URLs that look like Telegram virtual endpoints.
+6. **Proxy.** `ui/relay.js` maps FluxDown's route decision to direct or a fixed `http`/`socks4`/`socks5` endpoint. Reject unresolved routes, PAC, HTTPS proxies and proxy credentials; never silently fall back. `proxy.rs` adapts HTTP/SOCKS4 through a loopback SOCKS5 bridge for `grammers`.
+
+## Key Directories
+
+- `page/` — isolated-world UI/locator (`locator.js`, `telegram.js`) and main-world WebK bridge (`pinned.js`).
+- `ui/` — `relay.js` GPUI desktop view: helper staging/process lifecycle, receiver sync, login, proxy route, cache cleanup and logs.
+- `native/` — Rust sources, `Cargo.toml` and locked `Cargo.lock`. `bin/telegram-core.exe` is a build output.
+- `icons/` — view icon. `dist/` — generated plugin tree (edit root sources only).
+- `.build/` — optional vendored Rust toolchain fallback used by `build.ps1` (gitignored).
+- `README.md` — user-facing documentation; `AGENTS.md` — engineering guide; `LICENSE` — GPL-3.0.
+
+## Development Commands
+
+Build on Windows x64 with stable Rust (edition 2024, MSVC + Visual Studio C++ build tools), Node.js 20+ and the FluxDown plugin SDK. Run in PowerShell from the repository root:
+
+```powershell
+.\build.ps1
+```
+
+`build.ps1` runs `cargo test --locked --release`, builds the release helper, copies it to `bin/telegram-core.exe`, then runs `npx fluxdown-plugin-sdk pack` (recreates `dist/` and `local@telegram-media-<version>.fxplug`) and `validate`. It prefers PATH `cargo.exe` and falls back to `.build/cargo/bin/cargo.exe` with vendored `CARGO_HOME`/`RUSTUP_HOME`.
+
+```powershell
+cargo test --locked --manifest-path native/Cargo.toml
+cargo fmt --manifest-path native/Cargo.toml
+node --check main.js; node --check resolve.js
+npx fluxdown-plugin-sdk dev   # only after building a matching bin/telegram-core.exe
+```
+
+Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` entry of `native/Cargo.lock`; keep all three aligned or `--locked` fails. Current version: `1.0.0`. Do not change `identity` (`local@telegram-media`) when bumping versions—it is required for in-place upgrades. Keep `fluxdown-plugin.config.json` in sync when adding, renaming or removing packaged files (all `native/src/*.rs`, page/UI scripts, icon, `LICENSE`, `bin/telegram-core.exe`).
+
+## Code Conventions & Common Patterns
+
+- **Module formats.** `main.js`, `resolve.js` and `page/*.js` are self-contained classic-script IIFEs/globals (`flux`, `globalThis.resolve`, `globalThis.fluxTelegramLocate`). `ui/relay.js` is an ES module using FluxDown's GPUI runtime (`gpui-kit`, `gpui-base`, `gpui-component`, `fluxdown`). JS uses camelCase; Rust uses snake_case with camelCase serde wire fields.
+- **Capability boundary.** Main-world scripts read Telegram state but never call the FluxDown bridge. Isolated page scripts call narrowly scoped RPCs. `main.js` and Rust revalidate caller, origin, type, size and format. Treat page events, RPC arguments and `ctx.pageUrl` as untrusted even if `page/telegram.js` checked them. Retain trusted-user-click checks for download initiation.
+- **Errors and state.** Page code maps `{error: "invalid|limited|rejected|..."}` to localized `error*` keys in `UI_MESSAGES` (`page/telegram.js`; languages `en`, `zh-CN`, `zh-TW`, `ru`, `my`). Desktop and Rust messages are Chinese. Rust uses `anyhow` plus `errors::describe` for RPC/flood-wait classification and translation. Keep existing bounds: 512 jobs / 128 queued / 20 creations per minute in `main.js`, 2 desktop transfers, 24 in-flight chunks, up to 4 DC connections.
+- **Bounded memory and cancellation.** Use sequential range reads/writes, awaited relay writes for backpressure, `AbortController`, and cleanup on cancel/failure. Never buffer whole media. Bounded range GETs (≤1 MiB) wait until the full window is available before sending headers; unbounded ranges stream. Partial cache expires after 30 minutes and is reused only by the same helper/login; cancellation discards the active partial.
+- **Platform invariants.** Stage the Rust helper into the data directory because Windows locks running executables. Emit only newline-delimited JSON on Rust stdout. Keep the hidden `Label` overlay in `ui/relay.js` for Windows accessibility. Keep the `#flux-telegram=<size>` fragment out of HTTP requests. Do not auto-restart or uninstall FluxDown while relay/download tasks are active.
+- **Formatting/attribution.** Run `cargo fmt`. Preserve the Nestor Qin attribution headers in `page/pinned.js` and `page/telegram.js`, GPL-3.0 SPDX headers in Rust files and `resolve.js`, and ship `LICENSE`.
+
+## Important Files
+
+- `manifest.json` — plugin identity, version, permissions (`desktop`, `pageScripts`, `tasks`), resolver match, view and page-script worlds/matches/order.
+- `main.js` — RPC/task coordinator and authorization boundary; `resolve.js` — loopback relay resolver.
+- `fluxdown-plugin.config.json` — explicit packaged asset list; keep in sync with sources.
+- `page/telegram.js` — media selection, UI, progress, polling and translations; `page/locator.js` — locator capture; `page/pinned.js` — WebK main-world bridge.
+- `ui/relay.js` — desktop view, helper staging/spawn, login UI, cache cleanup, proxy route selection.
+- `native/src/main.rs` — stdio loop, task lifecycle, chunk download/hedging; `relay.rs` — loopback HTTP relay and sparse cache; `account.rs` — session, QR login, DC pool; `lookup.rs` — locator/message lookup and media validation; `proxy.rs` — proxy transport/adapter; `chunks.rs` — chunk planning and demand; `pacing.rs` — flood-wait budgets/cooldowns; `errors.rs` — RPC error classification/translation.
+- `README.md` — user-facing purpose, features, install/login/proxy/build instructions and architecture diagram; update with behavior or architecture changes.
+- `LICENSE` — GPL-3.0, required in shipped assets; `build.ps1` — build/test/package pipeline.
+
+## Runtime/Tooling Preferences
+
+- FluxDown supplies `flux` and GPUI. The helper targets Windows x64 and needs no separately installed interpreter. Rust edition 2024 with dependencies locked by `native/Cargo.lock` (`--locked`).
+- Proxy routes: direct, HTTP CONNECT, SOCKS4 and SOCKS5 only. Reject unresolved routes, PAC, HTTPS proxies and proxy credentials; never silently fall back. Route changes are rejected while downloads run.
+- Session and cache data live under the plugin data directory (`telegram-relay/`): `account-rust.json`, `dc-pool.json`, `peer-cache.json`, `relay-state.json`. Keep them private; login/logout/reset clears peer index, partials and DC pool as applicable.
+- Upgrade in place with the same plugin identity after active transfers finish. Closing the Telegram tab after desktop acceptance leaves the job in FluxDown.
+
+## Testing & QA
+
+- **Rust:** 44 inline tests in 6 `#[cfg(test)]` modules (`chunks.rs` 6, `errors.rs` 5, `lookup.rs` 6, `main.rs` 10, `proxy.rs` 2, `relay.rs` 15) cover chunk demand/resume, error classification, link/media policy, hedging/retry/cancellation, proxy handshakes/forwarding, and loopback HTTP/cache lifecycle. Run `cargo test --locked --release --manifest-path native/Cargo.toml --target-dir native/target` (as `build.ps1` does) or `cargo test --locked --manifest-path native/Cargo.toml`. `account.rs` and `pacing.rs` have no direct tests (pacing is exercised indirectly via `main.rs`).
+- **JS:** no npm test or lint script and no coverage threshold. Check syntax with `node --check`; `npx fluxdown-plugin-sdk validate` is the packaging gate. The entire JS layer (`main.js` validation, `resolve.js`, `ui/relay.js`, page scripts) requires manual verification.
+- **Manual QA checklist (FluxDown + Telegram Web):**
+  - Test a direct media URL and a page-only blob/virtual URL; confirm both produce a FluxDown task and the expected file.
+  - Exercise WebA (`/a/`, `webz.telegram.org`) and WebK (`/k/`, `webk.telegram.org`) selectors, including stories and pinned audio when changed.
+  - For streamed files, verify closing the page after handoff keeps the desktop download running; check completion, byte/range integrity, progress, cancel/retry cleanup, and relay inactive/restarted behavior.
+  - Test ordinary channel/group media with saving restricted: even direct URLs with restriction markers must use desktop message lookup. Verify protected private chats, restricted stories and self-destructing media remain blocked.
+  - Check chosen route, login, missing-message link prompt and logs in **Telegram 推流**; a failed proxy must never trigger a browser download.
+- **Release checklist:** bump version in all three files, run `cargo fmt` and `.\build.ps1`, install the `.fxplug` (or load the repo root as a dev plugin), approve permissions, enable page scripts and refresh Telegram. Remove old `.fxplug` archives and local build caches before publishing.
+
+Useful upstream references: [FluxDown plugin overview](https://fluxdown.com/docs/zh/plugins/overview/), [page scripts guide](https://fluxdown.com/docs/zh/plugins/page-scripts-guide/), [plugin SDK CLI](https://fluxdown.com/docs/zh/plugins/sdk/), and [original Telegram downloader](https://greasyfork.org/zh-CN/scripts/446342-telegram-media-downloader).

@@ -1,0 +1,6 @@
+/.build/
+/native/target/
+/bin/
+/dist/
+/*.fxplug
+/WATCHDOG.yml

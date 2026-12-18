@@ -1,0 +1,23 @@
+{
+  "assets": [
+    "icons/telegram.svg",
+    "resolve.js",
+    "ui/relay.js",
+    "bin/telegram-core.exe",
+    "build.ps1",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/src/chunks.rs",
+    "native/src/errors.rs",
+    "native/src/main.rs",
+    "native/src/relay.rs",
+    "native/src/pacing.rs",
+    "native/src/account.rs",
+    "native/src/lookup.rs",
+    "native/src/proxy.rs",
+    "page/pinned.js",
+    "page/locator.js",
+    "page/telegram.js",
+    "LICENSE"
+  ]
+}

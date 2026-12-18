@@ -1,0 +1,43 @@
+{
+  "identity": "local@telegram-media",
+  "name": "Telegram 媒体下载器",
+  "version": "1.0.0",
+  "description": "使用 FluxDown 桌面代理与下载线程设置推流 Telegram 媒体。缓存跟随默认下载目录，支持查看和清理。内置 Windows x64 Rust 服务，首次登录需填写 Telegram API ID 和 API Hash 并扫码授权。",
+  "main": { "entry": "main.js", "events": ["onCancel", "onDone"] },
+  "resolvers": [
+    {
+      "entry": "resolve.js",
+      "match": { "urls": ["http://127.0.0.1:*/media/*#flux-telegram=*"] }
+    }
+  ],
+  "permissions": ["desktop", "pageScripts", "tasks"],
+  "contributes": {
+    "views": [
+      {
+        "id": "telegram-relay",
+        "title": "Telegram 推流",
+        "location": "activity",
+        "icon": "icons/telegram.svg",
+        "desktop": {
+          "entry": "ui/relay.js"
+        }
+      }
+    ],
+    "pageScripts": [
+      {
+        "id": "pinned-audio",
+        "title": "读取 WebK 当前媒体的消息标识和置顶播放器来源",
+        "matches": ["https://web.telegram.org/k/*", "https://webk.telegram.org/*"],
+        "world": "main",
+        "js": ["page/pinned.js"]
+      },
+      {
+        "id": "media-download",
+        "title": "媒体下载按钮与推流进度面板",
+        "matches": ["https://web.telegram.org/a/*", "https://web.telegram.org/k/*", "https://webk.telegram.org/*", "https://webz.telegram.org/*"],
+        "world": "isolated",
+        "js": ["page/locator.js", "page/telegram.js"]
+      }
+    ]
+  }
+}
