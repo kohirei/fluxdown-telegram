@@ -12,4 +12,10 @@ cp "$target/release/telegram-core" bin/telegram-core
 chmod +x bin/telegram-core
 
 npx --yes fluxdown-plugin-sdk pack
+version=$(node -p "require('./manifest.json').version")
+identity=$(node -p "require('./manifest.json').identity")
+name="${identity#*@}"
+if [ -f "${identity}-${version}.fxplug" ]; then
+  mv "${identity}-${version}.fxplug" "${name}-${version}.fxplug"
+fi
 npx --yes fluxdown-plugin-sdk validate

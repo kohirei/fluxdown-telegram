@@ -1,6 +1,6 @@
 # Telegram 媒体下载器（FluxDown 插件）
 
-> 版本：1.0.0 · 插件标识：`kohirei@telegram-media` · 许可证：GPL-3.0-only
+> 版本：1.0.0 · 插件名：`telegram-media` · 许可证：GPL-3.0-only
 
 本 README 面向使用者和贡献者，说明插件的作用、安装与登录流程、代理与缓存策略、从源码构建的方法，以及整体架构图。面向 AI 助手/开发者的工程约定、校验边界和测试清单见 [AGENTS.md](AGENTS.md)。
 
@@ -120,7 +120,7 @@ flowchart LR
 
 - **退出登录** 会撤销 Rust 会话。较早的 Telethon 会话需在 Telegram 的“设备”页面单独撤销。
 - **重置本地登录状态** 需要确认，只删除本机登录文件，之后需重新扫码；它不会撤销 Telegram 服务端设备。
-- 升级时保持插件标识 `kohirei@telegram-media` 不变，并在活动传输结束后原地升级。桌面视图打开时会通过 FluxDown 代理验证已保存会话；连接失败不会破坏本地会话。
+- 升级时保持 `manifest.json` 的插件标识不变，并在活动传输结束后原地升级。桌面视图打开时会通过 FluxDown 代理验证已保存会话；连接失败不会破坏本地会话。
 - 会话文件（`account-rust.json`）、DC 授权池（`dc-pool.json`）、peer 缓存与中继状态位于插件数据目录的 `telegram-relay/`（无数据目录时为 `~/.flux-telegram-relay`），请勿分享或提交。
 
 ## 代理规则
@@ -160,7 +160,7 @@ bash ./build.sh
 1. `cargo test --locked --release --manifest-path native/Cargo.toml --target-dir native/target`
 2. `cargo build --locked --release ...`
 3. 复制 Rust 可执行文件到 `bin/`：Linux 为 `bin/telegram-core`，Windows 为 `bin/telegram-core.exe`
-4. `npx --yes fluxdown-plugin-sdk pack`（重新生成 `dist/` 与根目录 `kohirei@telegram-media-<version>.fxplug`）
+4. `npx --yes fluxdown-plugin-sdk pack` 并重命名为根目录 `telegram-media-<version>.fxplug`（同时生成 `dist/`）
 5. `npx --yes fluxdown-plugin-sdk validate`
 
 Windows 下若 PATH 中没有 `cargo.exe`，`build.ps1` 会回退到仓库内 `.build/` 的便携 Rust 工具链。常用单项命令：

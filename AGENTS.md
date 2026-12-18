@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A JavaScript FluxDown plugin (`kohirei@telegram-media`, version `1.0.0`, UI name **Telegram 媒体下载器**) adds download controls to Telegram Web (WebA/WebK, stories, pinned media, 5 UI languages). FluxDown downloads direct media URLs itself. For virtual, blob, restricted or page-only media, an independently authorized desktop Telegram client (`native/telegram-core`, `.exe` on Windows) streams media to a loopback HTTP relay that FluxDown reads with HTTP range requests.
+A JavaScript FluxDown plugin (`telegram-media`, version `1.0.0`, UI name **Telegram 媒体下载器**) adds download controls to Telegram Web (WebA/WebK, stories, pinned media, 5 UI languages). FluxDown downloads direct media URLs itself. For virtual, blob, restricted or page-only media, an independently authorized desktop Telegram client (`native/telegram-core`, `.exe` on Windows) streams media to a loopback HTTP relay that FluxDown reads with HTTP range requests.
 
 Derived from Nestor Qin's Telegram Media Downloader 2.0; preserve attribution headers and GPL-3.0 `LICENSE`. `README.md` is the user-facing overview (purpose, install/login/proxy usage, architecture diagram); keep it in sync when behavior or architecture changes. This file is the engineering/AI-assistant guide.
 
@@ -37,7 +37,7 @@ bash ./build.sh          # Linux (default CI platform)
 .\build.ps1              # Windows
 ```
 
-Both scripts run `cargo test --locked --release`, build the release helper, copy it to `bin/` (`telegram-core` on Linux/macOS, `telegram-core.exe` on Windows), then run `npx --yes fluxdown-plugin-sdk pack` (recreates `dist/` and `kohirei@telegram-media-<version>.fxplug`) and `validate`. `build.ps1` prefers PATH `cargo.exe` and falls back to `.build/cargo/bin/cargo.exe` with vendored `CARGO_HOME`/`RUSTUP_HOME`.
+Both scripts run `cargo test --locked --release`, build the release helper, copy it to `bin/` (`telegram-core` on Linux/macOS, `telegram-core.exe` on Windows), run `npx --yes fluxdown-plugin-sdk pack` (recreates `dist/` and `<identity>-<version>.fxplug`), rename the archive to `telegram-media-<version>.fxplug`, then run `validate`. `build.ps1` prefers PATH `cargo.exe` and falls back to `.build/cargo/bin/cargo.exe` with vendored `CARGO_HOME`/`RUSTUP_HOME`.
 
 ```bash
 cargo test --locked --manifest-path native/Cargo.toml
@@ -46,7 +46,7 @@ node --check main.js; node --check resolve.js
 npx fluxdown-plugin-sdk dev   # only after building a matching bin/telegram-core or bin/telegram-core.exe
 ```
 
-Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` entry of `native/Cargo.lock`; keep all three aligned or `--locked` fails. Current version: `1.0.0`. Do not change `identity` (`kohirei@telegram-media`) when bumping versions—it is required for in-place upgrades. Keep `fluxdown-plugin.config.json` in sync when adding, renaming or removing packaged files (all `native/src/*.rs`, page/UI scripts, icon, `LICENSE`, `build.ps1`, `build.sh`, and both `bin/telegram-core` / `bin/telegram-core.exe`; the SDK skips whichever helper is absent for the current platform).
+Version lives in `manifest.json`, `native/Cargo.toml` and the `telegram-core` entry of `native/Cargo.lock`; keep all three aligned or `--locked` fails. Current version: `1.0.0`. FluxDown SDK 0.7.0 requires `manifest.json` `identity` to remain present and match `^[a-z0-9_-]+@[a-z0-9_-]+$` (`author@name`); do not change it when bumping versions—it is required for in-place upgrades. Build scripts rename the packed archive to `<name>-<version>.fxplug` (`telegram-media-<version>.fxplug`). Keep `fluxdown-plugin.config.json` in sync when adding, renaming or removing packaged files (all `native/src/*.rs`, page/UI scripts, icon, `LICENSE`, `build.ps1`, `build.sh`, and both `bin/telegram-core` / `bin/telegram-core.exe`; the SDK skips whichever helper is absent for the current platform).
 
 ## Code Conventions & Common Patterns
 

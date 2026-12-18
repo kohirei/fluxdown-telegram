@@ -18,6 +18,11 @@ try {
     Copy-Item "$target/release/telegram-core.exe" bin/telegram-core.exe -Force
     npx.cmd --yes fluxdown-plugin-sdk pack
     if ($LASTEXITCODE) { throw 'Plugin packaging failed.' }
+    $manifest = Get-Content manifest.json -Raw | ConvertFrom-Json
+    $name = ($manifest.identity -split '@', 2)[-1]
+    $source = "$($manifest.identity)-$($manifest.version).fxplug"
+    $target = "$name-$($manifest.version).fxplug"
+    if ($source -ne $target -and (Test-Path $source)) { Move-Item $source $target -Force }
     npx.cmd --yes fluxdown-plugin-sdk validate
     if ($LASTEXITCODE) { throw 'Plugin validation failed.' }
 } finally {
