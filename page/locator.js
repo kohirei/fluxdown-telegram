@@ -18,9 +18,9 @@
             typeof value.mediaId === "string" && (!value.mediaId || mediaPattern.test(value.mediaId))) target = value;
       } catch { /* Ignore malformed page events. */ }
     };
-    document.addEventListener("flux-telegram:viewer", receive);
-    document.dispatchEvent(new Event("flux-telegram:read-viewer"));
-    document.removeEventListener("flux-telegram:viewer", receive);
+    document.addEventListener("fluxdown-telegram:viewer", receive);
+    document.dispatchEvent(new Event("fluxdown-telegram:read-viewer"));
+    document.removeEventListener("fluxdown-telegram:viewer", receive);
     return target;
   }
 
@@ -41,7 +41,7 @@
   if (!webK) {
     document.addEventListener("click", event => {
       if (!event.isTrusted || !(event.target instanceof Element)) return;
-      if (event.target.closest("#MediaViewer, #flux-tg-panel")) return;
+      if (event.target.closest("#MediaViewer, #fluxdown-tg-panel")) return;
       opening = null;
       if (!event.target.closest("img, video, .media-inner, .media-content, .Photo, .Video, [id^='album-media-message-']")) return;
       const row = rowInfo(event.target);
@@ -64,7 +64,7 @@
     return opening.row;
   }
 
-  globalThis.fluxTelegramLocate = (url, kind, context, selected, metadata) => {
+  globalThis.fluxdownTelegramLocate = (url, kind, context, selected, metadata) => {
     const story = context === "story";
     const pinned = context === "pinned";
     const chatContext = context === "chat";

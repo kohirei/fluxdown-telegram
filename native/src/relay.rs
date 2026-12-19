@@ -1456,8 +1456,13 @@ mod tests {
             assert!(res.starts_with("HTTP/1.1 403 "));
         }
         for method in ["POST", "PUT", "DELETE"] {
-            let res =
-                response(&relay, method, writer.key(), "X-Flux-Telegram: desktop\r\n").await?;
+            let res = response(
+                &relay,
+                method,
+                writer.key(),
+                "X-Fluxdown-Telegram: desktop\r\n",
+            )
+            .await?;
             assert!(res.starts_with("HTTP/1.1 405 "));
         }
         let suffix = format!("{}/finish", writer.key());

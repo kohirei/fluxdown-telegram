@@ -281,7 +281,7 @@ flux.rpc.handle("updateMedia", async (args, ctx) => {
     job.fileName = fileName;
     job.state = "creating";
     // Only the resolver needs the size marker. URL fragments never reach HTTP.
-    const url = `http://127.0.0.1:${port}/media/${key}#flux-telegram=${size}`;
+    const url = `http://127.0.0.1:${port}/media/${key}#fluxdown-telegram=${size}`;
     const result = await createTask({ url, fileName, segments }, size);
     if (job.finished || !active() || args.port !== port) {
       if (result.taskId) {

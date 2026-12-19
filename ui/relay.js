@@ -657,7 +657,7 @@ export default class TelegramRelayView extends View {
       try {
         const source = helperPath();
         if (!(await exists(source))) throw new Error(`安装包缺少 bin/${HELPER_NAME}，请重新安装完整插件。`);
-        this.workDir = process.dataDir ? join(process.dataDir, "telegram-relay") : join(homedir(), ".flux-telegram-relay");
+        this.workDir = process.dataDir ? join(process.dataDir, "telegram-relay") : join(homedir(), ".fluxdown-telegram-relay");
         await mkdir(this.workDir, { recursive: true });
         if (gen !== this.generation) return;
         let command;

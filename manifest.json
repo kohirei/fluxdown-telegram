@@ -7,7 +7,7 @@
   "resolvers": [
     {
       "entry": "resolve.js",
-      "match": { "urls": ["http://127.0.0.1:*/media/*#flux-telegram=*"] }
+      "match": { "urls": ["http://127.0.0.1:*/media/*#fluxdown-telegram=*"] }
     }
   ],
   "permissions": ["desktop", "pageScripts", "tasks"],

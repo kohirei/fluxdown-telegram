@@ -7,19 +7,19 @@
       media?.currentSrc || media?.querySelector("source")?.src;
 
   // WebK keeps the selected message on the viewer, outside the isolated DOM.
-  document.addEventListener("flux-telegram:read-viewer", () => {
+  document.addEventListener("fluxdown-telegram:read-viewer", () => {
     const viewer = window.appMediaViewer;
     const target = viewer?.target;
     if (!target?.mid || !target.peerId || viewer.wholeDiv !== document.querySelector(".media-viewer-whole")) return;
     const media = target.message?.media;
     const id = media?.document?.id ?? media?.photo?.id;
     const mediaId = typeof id === "number" && !Number.isSafeInteger(id) ? "" : String(id ?? "");
-    document.dispatchEvent(new CustomEvent("flux-telegram:viewer", {
+    document.dispatchEvent(new CustomEvent("fluxdown-telegram:viewer", {
       detail: JSON.stringify({ mid: Number(target.mid), peerId: String(target.peerId), mediaId })
     }));
   });
 
-  document.addEventListener("flux-telegram:read-pinned", () => {
+  document.addEventListener("fluxdown-telegram:read-pinned", () => {
     const pinned = document.querySelector(".pinned-audio");
     const mid = pinned?.dataset.mid;
     if (!mid) return;
@@ -31,7 +31,7 @@
     const media = entry?.audio;
     const url = getMediaSource(media);
     if (!url) return;
-    document.dispatchEvent(new CustomEvent("flux-telegram:pinned", {
+    document.dispatchEvent(new CustomEvent("fluxdown-telegram:pinned", {
       detail: JSON.stringify({ url, kind: media.tagName === "AUDIO" ? "audio" : "video" })
     }));
   });

@@ -64,7 +64,7 @@ flowchart LR
     MAIN -- "flux.tasks.create" --> ENGINE
     ENGINE -- "HTTP Range GET" --> RELAY
     ENGINE --> DISK
-    RESOLVE -. "匹配 127.0.0.1/media/<key>#flux-telegram=<size>" .-> ENGINE
+    RESOLVE -. "匹配 127.0.0.1/media/<key>#fluxdown-telegram=<size>" .-> ENGINE
 ```
 
 ### 数据流说明
@@ -73,7 +73,7 @@ flowchart LR
 2. **页面到插件**：页面只能调用 `main.js` 暴露的页面 RPC。`main.js` 校验调用方、Telegram 来源、URL、文件名、locator、key、大小和分段；只有桌面端能通过 `syncReceiver` 领取任务、通过 `updateMedia` 发布中继文件。
 3. **桌面到 Rust 服务**：`ui/relay.js` 按平台选择 `bin/telegram-core.exe`（Windows）或 `bin/telegram-core`（Linux），暂存到插件数据目录（`telegram-relay/`）并在 Unix 上设置可执行权限后启动，以换行分隔 JSON 通信；每秒心跳同步任务并领取队列。
 4. **拉取与中继**：Rust 服务登录 Telegram，解析消息并校验媒体权限，将分块写入 `<save_dir>/.fluxdown-telegram-cache/` 的稀疏缓存，同时通过 `127.0.0.1` 的回环 HTTP 中继提供 `GET`/`HEAD` Range 读取。
-5. **FluxDown 落盘**：`main.js` 用 `updateMedia` 创建形如 `http://127.0.0.1:<port>/media/<48hex>#flux-telegram=<size>` 的任务；`resolve.js` 只识别该格式，去掉 fragment 后交给 FluxDown 引擎按 1 MiB 窗口读取并写入最终文件。
+5. **FluxDown 落盘**：`main.js` 用 `updateMedia` 创建形如 `http://127.0.0.1:<port>/media/<48hex>#fluxdown-telegram=<size>` 的任务；`resolve.js` 只识别该格式，去掉 fragment 后交给 FluxDown 引擎按 1 MiB 窗口读取并写入最终文件。
 
 ## 目录结构
 
@@ -121,7 +121,7 @@ flowchart LR
 - **退出登录** 会撤销 Rust 会话。较早的 Telethon 会话需在 Telegram 的“设备”页面单独撤销。
 - **重置本地登录状态** 需要确认，只删除本机登录文件，之后需重新扫码；它不会撤销 Telegram 服务端设备。
 - 升级时保持 `manifest.json` 的插件标识不变，并在活动传输结束后原地升级。桌面视图打开时会通过 FluxDown 代理验证已保存会话；连接失败不会破坏本地会话。
-- 会话文件（`account-rust.json`）、DC 授权池（`dc-pool.json`）、peer 缓存与中继状态位于插件数据目录的 `telegram-relay/`（无数据目录时为 `~/.flux-telegram-relay`），请勿分享或提交。
+- 会话文件（`account-rust.json`）、DC 授权池（`dc-pool.json`）、peer 缓存与中继状态位于插件数据目录的 `telegram-relay/`（无数据目录时为 `~/.fluxdown-telegram-relay`），请勿分享或提交。
 
 ## 代理规则
 

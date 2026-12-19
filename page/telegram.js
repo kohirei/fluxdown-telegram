@@ -126,7 +126,7 @@
 
   const isWebK = location.hostname === "webk.telegram.org" || location.pathname.startsWith("/k/");
   const isWebA = location.hostname === "webz.telegram.org" || location.pathname.startsWith("/a/");
-  const LANGUAGE_STORAGE_KEY = "flux-telegram-language";
+  const LANGUAGE_STORAGE_KEY = "fluxdown-telegram-language";
   const BRIDGE_LANGUAGE_KEY = "language";
   const REFRESH_DELAY = 2000;
 
@@ -453,7 +453,7 @@
   const locateMedia = (url, kind, readMedia, node, metadata) => {
     const context = hoverReaders.has(readMedia) ? "chat" :
       readMedia === getPinnedMedia ? "pinned" : readMedia === storyA || readMedia === storyK ? "story" : "viewer";
-    return globalThis.fluxTelegramLocate(url, kind, context, node, metadata);
+    return globalThis.fluxdownTelegramLocate(url, kind, context, node, metadata);
   };
 
   const downloadMedia = ({ url, kind, metadata, locator: selected }, readMedia, locator) => {
@@ -509,9 +509,9 @@
         if (value?.kind === "audio" || value?.kind === "video") media = value;
       } catch { /* 忽略格式错误的页面事件。 */ }
     };
-    document.addEventListener("flux-telegram:pinned", receive);
-    document.dispatchEvent(new Event("flux-telegram:read-pinned"));
-    document.removeEventListener("flux-telegram:pinned", receive);
+    document.addEventListener("fluxdown-telegram:pinned", receive);
+    document.dispatchEvent(new Event("fluxdown-telegram:read-pinned"));
+    document.removeEventListener("fluxdown-telegram:pinned", receive);
     return media;
   };
 
@@ -658,8 +658,8 @@
   };
 
   const HOVER_MEDIA_SELECTOR = ".media-inner, .media-container, .attachment, .album-item-media";
-  const HOVER_EXCLUDE_SELECTOR = "#MediaViewer, .media-viewer-whole, #StoryViewer, #stories-viewer, .pinned-audio, #flux-tg-panel";
-  const HOVER_LOCATOR_PREFIX = "flux-telegram-locator://";
+  const HOVER_EXCLUDE_SELECTOR = "#MediaViewer, .media-viewer-whole, #StoryViewer, #stories-viewer, .pinned-audio, #fluxdown-tg-panel";
+  const HOVER_LOCATOR_PREFIX = "fluxdown-telegram-locator://";
   const findHoverMedia = (target) => {
     if (!(target instanceof Element)) return null;
     const media = target.closest(HOVER_MEDIA_SELECTOR);
@@ -742,7 +742,7 @@
 
   const hoverButton = document.createElement("button");
   hoverButton.type = "button";
-  hoverButton.className = "flux-tg-download flux-tg-hover";
+  hoverButton.className = "fluxdown-tg-download fluxdown-tg-hover";
   hoverButton.hidden = true;
   hoverButton.innerHTML = DOWNLOAD_ICON;
   document.body.appendChild(hoverButton);
@@ -838,10 +838,10 @@
 
   const addButton = (container, readMedia, compact = false) => {
     if (!container) return;
-    let button = container.querySelector(".flux-tg-download");
+    let button = container.querySelector(".fluxdown-tg-download");
     if (!button) {
       button = document.createElement("button");
-      button.className = compact ? "flux-tg-download flux-tg-compact" : "flux-tg-download";
+      button.className = compact ? "fluxdown-tg-download fluxdown-tg-compact" : "fluxdown-tg-download";
       button.type = "button";
       button.innerHTML = DOWNLOAD_ICON;
       button.addEventListener("click", event => {
@@ -854,7 +854,7 @@
       if (spacer) spacer.after(button);
       else container.prepend(button);
     } else {
-      button.classList.toggle("flux-tg-compact", compact);
+      button.classList.toggle("fluxdown-tg-compact", compact);
     }
     const media = getSource(readMedia);
     const reason = media ? media.reason : "loadingMedia";
@@ -881,26 +881,26 @@
   };
 
   const panel = document.createElement("section");
-  panel.id = "flux-tg-panel";
+  panel.id = "fluxdown-tg-panel";
   panel.dir = "ltr";
   panel.hidden = true;
   panel.innerHTML = `
     <div class="tel-panel-heading">
       <strong class="tel-panel-title"></strong>
       <div class="tel-panel-tools">
-        <button class="tel-settings-toggle" type="button" aria-expanded="false" aria-controls="flux-tg-settings">
+        <button class="tel-settings-toggle" type="button" aria-expanded="false" aria-controls="fluxdown-tg-settings">
           <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M10 2h4l.6 3 2 1.2 2.9-.9 2 3.4-2.3 2v2.6l2.3 2-2 3.4-2.9-.9-2 1.2L14 22h-4l-.6-3-2-1.2-2.9.9-2-3.4 2.3-2v-2.6l-2.3-2 2-3.4 2.9.9 2-1.2Z"/><circle cx="12" cy="12" r="3"/></svg>
         </button>
-        <button class="tel-panel-toggle" type="button" aria-expanded="true" aria-controls="flux-tg-list"></button>
+        <button class="tel-panel-toggle" type="button" aria-expanded="true" aria-controls="fluxdown-tg-list"></button>
       </div>
     </div>
-    <div id="flux-tg-settings" class="tel-language-setting" hidden><label for="flux-tg-language"></label><select id="flux-tg-language"></select></div>
-    <div id="flux-tg-list" class="flux-tg-list"></div>`;
+    <div id="fluxdown-tg-settings" class="tel-language-setting" hidden><label for="fluxdown-tg-language"></label><select id="fluxdown-tg-language"></select></div>
+    <div id="fluxdown-tg-list" class="fluxdown-tg-list"></div>`;
   const toggle = panel.querySelector(".tel-panel-toggle");
-  const list = panel.querySelector(".flux-tg-list");
-  const settings = panel.querySelector("#flux-tg-settings");
+  const list = panel.querySelector(".fluxdown-tg-list");
+  const settings = panel.querySelector("#fluxdown-tg-settings");
   const settingsToggle = panel.querySelector(".tel-settings-toggle");
-  const languageSelect = panel.querySelector("#flux-tg-language");
+  const languageSelect = panel.querySelector("#fluxdown-tg-language");
 
   const setSettingsOpen = (open) => {
     const returnFocus = !open && settings.contains(document.activeElement);
@@ -937,13 +937,13 @@
     panel.setAttribute("aria-label", t("mediaDownloads"));
     settingsToggle.title = t("settings");
     settingsToggle.setAttribute("aria-label", t("settings"));
-    panel.querySelector("#flux-tg-settings label").textContent = t("language");
+    panel.querySelector("#fluxdown-tg-settings label").textContent = t("language");
     languageSelect.querySelector('[value="auto"]').textContent = t("automatic");
     languageSelect.value = languagePreference;
     toggle.textContent = t(list.hidden ? "show" : "hide");
     for (const task of downloadTasks.values()) renderTask(task);
     updateTaskPanel();
-    document.querySelectorAll("button.flux-tg-download").forEach(button => {
+    document.querySelectorAll("button.fluxdown-tg-download").forEach(button => {
       localizeDownloadButton(button, button.dataset.reason);
     });
   };
@@ -990,26 +990,26 @@
 
   const style = document.createElement("style");
   style.textContent = `
-    button.flux-tg-download {
+    button.fluxdown-tg-download {
       display: inline-flex; align-items: center; justify-content: center; flex: 0 0 36px; align-self: center;
       width: 36px; height: 36px; margin: 0 4px; padding: 0; border: none; border-radius: 50%;
       color: white; background: #1768ae; cursor: pointer;
     }
-    button.flux-tg-download svg { width: 20px; height: 20px; display: block; }
-    button.flux-tg-download.flux-tg-compact {
+    button.fluxdown-tg-download svg { width: 20px; height: 20px; display: block; }
+    button.fluxdown-tg-download.fluxdown-tg-compact {
       flex: 0 0 32px; width: 32px; height: 32px; margin: 0 2px;
     }
-    button.flux-tg-download.flux-tg-compact svg { width: 18px; height: 18px; }
-    button.flux-tg-download:hover { background: #10528c; }
-    button.flux-tg-download:focus-visible { outline: 2px solid white; outline-offset: -4px; }
-    button.flux-tg-download:disabled { opacity: .55; cursor: not-allowed; }
-    button.flux-tg-download[data-reason="loadingMedia"] { cursor: wait; }
-    button.flux-tg-download.flux-tg-hover {
+    button.fluxdown-tg-download.fluxdown-tg-compact svg { width: 18px; height: 18px; }
+    button.fluxdown-tg-download:hover { background: #10528c; }
+    button.fluxdown-tg-download:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+    button.fluxdown-tg-download:disabled { opacity: .55; cursor: not-allowed; }
+    button.fluxdown-tg-download[data-reason="loadingMedia"] { cursor: wait; }
+    button.fluxdown-tg-download.fluxdown-tg-hover {
       position: fixed; z-index: 2147483645; flex: none; margin: 0;
       box-shadow: 0 2px 10px #0007;
     }
-    button.flux-tg-download.flux-tg-hover[hidden] { display: none; }
-    #flux-tg-panel {
+    button.fluxdown-tg-download.fluxdown-tg-hover[hidden] { display: none; }
+    #fluxdown-tg-panel {
       --tel-bg: #fff; --tel-fg: #202b36; --tel-muted: #556472; --tel-line: #d9e1e8;
       --tel-track: #e9eef3; --tel-accent: #1967b3; --tel-error: #b42318;
       box-sizing: border-box; position: fixed; right: max(12px, env(safe-area-inset-right)); bottom: max(12px, env(safe-area-inset-bottom));
@@ -1018,46 +1018,46 @@
       box-shadow: 0 6px 28px #0003; font: 13px/1.4 system-ui, sans-serif; overflow: hidden;
       display: flex; flex-direction: column; text-align: start;
     }
-    html.night #flux-tg-panel, html.theme-dark #flux-tg-panel {
+    html.night #fluxdown-tg-panel, html.theme-dark #fluxdown-tg-panel {
       --tel-bg: #202a35; --tel-fg: #f2f5f8; --tel-muted: #b0bdca; --tel-line: #455361;
       --tel-track: #394754; --tel-accent: #73b7ff; --tel-error: #ff9f97;
     }
-    #flux-tg-panel [hidden], #flux-tg-panel[hidden] { display: none !important; }
-    #flux-tg-panel * { box-sizing: border-box; }
-    #flux-tg-panel p { margin: 0; }
-    #flux-tg-panel .tel-panel-heading, #flux-tg-panel .tel-task-heading {
+    #fluxdown-tg-panel [hidden], #fluxdown-tg-panel[hidden] { display: none !important; }
+    #fluxdown-tg-panel * { box-sizing: border-box; }
+    #fluxdown-tg-panel p { margin: 0; }
+    #fluxdown-tg-panel .tel-panel-heading, #fluxdown-tg-panel .tel-task-heading {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
     }
-    #flux-tg-panel .tel-panel-heading { padding: 10px 12px; flex-shrink: 0; }
-    #flux-tg-panel .tel-panel-title { min-width: 0; overflow-wrap: anywhere; }
-    #flux-tg-panel .tel-panel-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-    #flux-tg-panel .tel-language-setting { display: flex; align-items: center; gap: 8px; padding: 0 12px 10px; flex-shrink: 0; }
-    #flux-tg-panel .tel-language-setting label { flex: 1; min-width: 0; color: var(--tel-muted); overflow-wrap: anywhere; }
-    #flux-tg-panel select { width: 150px; max-width: 55%; min-width: 0; min-height: 32px; font: inherit; color: var(--tel-fg); background: var(--tel-bg); border: 1px solid var(--tel-line); border-radius: 6px; padding: 4px; }
-    #flux-tg-panel .flux-tg-list { min-height: 0; overflow-y: auto; max-height: 440px; overscroll-behavior: contain; }
-    #flux-tg-panel .tel-task { padding: 12px; border-top: 1px solid var(--tel-line); }
-    #flux-tg-panel .filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-    #flux-tg-panel button {
+    #fluxdown-tg-panel .tel-panel-heading { padding: 10px 12px; flex-shrink: 0; }
+    #fluxdown-tg-panel .tel-panel-title { min-width: 0; overflow-wrap: anywhere; }
+    #fluxdown-tg-panel .tel-panel-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+    #fluxdown-tg-panel .tel-language-setting { display: flex; align-items: center; gap: 8px; padding: 0 12px 10px; flex-shrink: 0; }
+    #fluxdown-tg-panel .tel-language-setting label { flex: 1; min-width: 0; color: var(--tel-muted); overflow-wrap: anywhere; }
+    #fluxdown-tg-panel select { width: 150px; max-width: 55%; min-width: 0; min-height: 32px; font: inherit; color: var(--tel-fg); background: var(--tel-bg); border: 1px solid var(--tel-line); border-radius: 6px; padding: 4px; }
+    #fluxdown-tg-panel .fluxdown-tg-list { min-height: 0; overflow-y: auto; max-height: 440px; overscroll-behavior: contain; }
+    #fluxdown-tg-panel .tel-task { padding: 12px; border-top: 1px solid var(--tel-line); }
+    #fluxdown-tg-panel .filename { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    #fluxdown-tg-panel button {
       appearance: none; background: transparent; color: var(--tel-accent); border: 1px solid transparent;
       font: inherit; border-radius: 6px; padding: 5px 8px; min-height: 32px; cursor: pointer; flex-shrink: 0;
     }
-    #flux-tg-panel button:hover { background: var(--tel-track); }
-    #flux-tg-panel .tel-settings-toggle { display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 5px; color: var(--tel-muted); }
-    #flux-tg-panel .tel-settings-toggle:hover, #flux-tg-panel .tel-settings-toggle[aria-expanded="true"] { color: var(--tel-fg); background: var(--tel-track); }
-    #flux-tg-panel button:focus-visible, #flux-tg-panel select:focus-visible, #flux-tg-panel .tel-task:focus-visible { outline: 2px solid var(--tel-accent); outline-offset: -2px; }
-    #flux-tg-panel button:disabled { opacity: .5; cursor: default; }
-    #flux-tg-panel [data-action="dismiss"] { color: var(--tel-muted); font-size: 20px; }
-    #flux-tg-panel .progress { position: relative; min-height: 24px; margin: 8px 0; background: var(--tel-track); border-radius: 6px; overflow: hidden; }
-    #flux-tg-panel .progress > div { position: absolute; height: 100%; background: var(--tel-accent); opacity: .35; }
-    #flux-tg-panel .progress > p { position: relative; text-align: center; line-height: 1.5; padding: 3px 8px; overflow-wrap: anywhere; color: var(--tel-fg); }
-    #flux-tg-panel .tel-task-details { color: var(--tel-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-    #flux-tg-panel .tel-task-error { color: var(--tel-error); margin-top: 8px; overflow-wrap: anywhere; }
-    #flux-tg-panel .tel-task-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 4px; }
-    #flux-tg-panel .tel-task-state { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-    #flux-tg-panel [data-state="failed"] .progress > div { background: var(--tel-error); }
-    #flux-tg-panel .tel-indeterminate > div { width: 35% !important; animation: tel-download-progress 1.4s infinite ease-in-out; }
+    #fluxdown-tg-panel button:hover { background: var(--tel-track); }
+    #fluxdown-tg-panel .tel-settings-toggle { display: inline-flex; align-items: center; justify-content: center; width: 32px; padding: 5px; color: var(--tel-muted); }
+    #fluxdown-tg-panel .tel-settings-toggle:hover, #fluxdown-tg-panel .tel-settings-toggle[aria-expanded="true"] { color: var(--tel-fg); background: var(--tel-track); }
+    #fluxdown-tg-panel button:focus-visible, #fluxdown-tg-panel select:focus-visible, #fluxdown-tg-panel .tel-task:focus-visible { outline: 2px solid var(--tel-accent); outline-offset: -2px; }
+    #fluxdown-tg-panel button:disabled { opacity: .5; cursor: default; }
+    #fluxdown-tg-panel [data-action="dismiss"] { color: var(--tel-muted); font-size: 20px; }
+    #fluxdown-tg-panel .progress { position: relative; min-height: 24px; margin: 8px 0; background: var(--tel-track); border-radius: 6px; overflow: hidden; }
+    #fluxdown-tg-panel .progress > div { position: absolute; height: 100%; background: var(--tel-accent); opacity: .35; }
+    #fluxdown-tg-panel .progress > p { position: relative; text-align: center; line-height: 1.5; padding: 3px 8px; overflow-wrap: anywhere; color: var(--tel-fg); }
+    #fluxdown-tg-panel .tel-task-details { color: var(--tel-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #fluxdown-tg-panel .tel-task-error { color: var(--tel-error); margin-top: 8px; overflow-wrap: anywhere; }
+    #fluxdown-tg-panel .tel-task-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-top: 4px; }
+    #fluxdown-tg-panel .tel-task-state { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    #fluxdown-tg-panel [data-state="failed"] .progress > div { background: var(--tel-error); }
+    #fluxdown-tg-panel .tel-indeterminate > div { width: 35% !important; animation: tel-download-progress 1.4s infinite ease-in-out; }
     @keyframes tel-download-progress { from { left: -35%; } to { left: 100%; } }
-    @media (prefers-reduced-motion: reduce) { #flux-tg-panel .tel-indeterminate > div { animation: none; left: 32%; } }
+    @media (prefers-reduced-motion: reduce) { #fluxdown-tg-panel .tel-indeterminate > div { animation: none; left: 32%; } }
   `;
   document.head.appendChild(style);
   document.body.appendChild(panel);
@@ -1087,7 +1087,7 @@
     const observer = new MutationObserver((records) => {
       if (records.some((record) => {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
-        if (target?.closest("#flux-tg-panel, .flux-tg-download")) return false;
+        if (target?.closest("#fluxdown-tg-panel, .fluxdown-tg-download")) return false;
         return target?.closest(roots) || Array.from(record.addedNodes).some((node) =>
           node instanceof Element && (node.matches(roots) || node.querySelector(roots))
         );
