@@ -180,6 +180,7 @@ npx fluxdown-plugin-sdk dev   # 需先构建匹配的 bin/telegram-core 或 bin/
 
 - 推送到 `main`、提交 Pull Request 或手动触发时，默认在 `ubuntu-latest` 上运行 `bash ./build.sh`：Rust 测试、构建 Linux helper、打包并校验插件，上传 `fluxdown-plugin` 构建产物（`*.fxplug`）。
 - 推送 `v*` 标签（例如 `v1.0.0`）时，额外创建或更新对应 GitHub Release 并上传 `.fxplug` 成果文件。
+- 发布流程遵循 [FluxDown 插件发布规范](https://fluxdown.zerx.dev/docs/zh/contributing/plugins/)：标签必须与 `manifest.json` 版本一致（`v<version>`），工作流确认只有一个 `.fxplug`，Release 非草稿、非预发布且标记为 Latest，并只保留一个 `.fxplug` 附件。
 - Windows 构建仍可通过本地 `.\build.ps1` 完成；CI 默认平台为 Linux。
 - 发布新版本时同步更新 `manifest.json`、`native/Cargo.toml`、`native/Cargo.lock` 的版本号，提交推送后推送同名标签即可。
 

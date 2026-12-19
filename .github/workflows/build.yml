@@ -54,10 +54,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          package=$(ls *.fxplug | head -n 1)
-          if [ -z "$package" ]; then echo "No .fxplug package found." >&2; exit 1; fi
+          version=$(node -p "require('./manifest.json').version")
+          if [ "$tag" != "v${version}" ]; then
+            echo "Tag ${tag} does not match manifest version v${version}." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          packages=(*.fxplug)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one .fxplug package, found ${#packages[@]}." >&2
+            exit 1
+          fi
+          package="${packages[0]}"
           if gh release view "$tag" >/dev/null 2>&1; then
+            gh release view "$tag" --json assets --jq '.assets[] | select(.name | endswith(".fxplug")) | .name' |
+              while IFS= read -r asset; do
+                [ -z "$asset" ] || gh release delete-asset "$tag" "$asset" --yes
+              done
             gh release upload "$tag" "$package" --clobber
+            gh release edit "$tag" --latest --draft=false --prerelease=false
           else
-            gh release create "$tag" "$package" --title "$tag" --generate-notes
+            gh release create "$tag" "$package" --title "$tag" --generate-notes --latest
           fi
