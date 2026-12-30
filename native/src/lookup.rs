@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use std::{collections::HashMap, fmt, path::Path, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
+use crate::account::{ACCOUNT_GATE, WriteGate, write_json_file};
 use anyhow::{Error, Result, bail, ensure};
 use grammers_client::{
     Client, InvocationError,
@@ -9,6 +18,9 @@ use grammers_client::{
     session::types::{PeerId, PeerKind, PeerRef},
     tl::{self, enums::MessageMedia},
 };
+
+pub const PEER_CACHE: &str = "peer-cache.json";
+const RECOVERY_SCAN_LIMIT: usize = 200;
 
 #[derive(serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -31,24 +43,60 @@ impl fmt::Display for NeedsLink {
 
 impl std::error::Error for NeedsLink {}
 
-#[derive(Default)]
-pub struct PeerIndex(Mutex<HashMap<PeerId, PeerRef>>);
+// Telegram rejected the peer capability itself (not merely the media inside
+// it). Only this warrants evicting a cached PeerRef and resolving the peer again.
+#[derive(Debug)]
+struct StalePeerRef;
+
+impl fmt::Display for StalePeerRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("无法访问此会话，请提供消息链接。")
+    }
+}
+
+impl std::error::Error for StalePeerRef {}
+
+pub struct PeerIndex {
+    peers: Mutex<HashMap<PeerId, PeerRef>>,
+    gate: &'static WriteGate,
+    epoch: u64,
+    dirty: AtomicBool,
+}
+
+impl Default for PeerIndex {
+    fn default() -> Self {
+        Self::with_gate(&ACCOUNT_GATE)
+    }
+}
 
 impl PeerIndex {
+    fn with_gate(gate: &'static WriteGate) -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            gate,
+            epoch: gate.epoch(),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
     fn remember(&self, peer: PeerRef) {
-        let mut peers = self.0.lock().unwrap();
+        let mut peers = self.peers.lock().unwrap();
         if peers.len() >= 4096 {
             peers.clear();
         }
-        peers.insert(peer.id, peer);
+        if peers.insert(peer.id, peer) != Some(peer) {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     fn get(&self, id: PeerId) -> Option<PeerRef> {
-        self.0.lock().unwrap().get(&id).copied()
+        self.peers.lock().unwrap().get(&id).copied()
     }
 
     fn forget(&self, id: PeerId) {
-        self.0.lock().unwrap().remove(&id);
+        if self.peers.lock().unwrap().remove(&id).is_some() {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn load(path: &Path) -> Self {
@@ -60,7 +108,7 @@ impl PeerIndex {
             return index;
         };
         {
-            let mut peers = index.0.lock().unwrap();
+            let mut peers = index.peers.lock().unwrap();
             for (id, reference) in entries.into_iter().take(4096) {
                 peers.insert(id, reference);
             }
@@ -68,22 +116,35 @@ impl PeerIndex {
         index
     }
 
-    pub fn save(&self, path: &Path) {
-        let snapshot: Vec<(PeerId, PeerRef)> = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, reference)| (*id, *reference))
-            .collect();
-        let write = || -> Result<()> {
-            let mut file = tempfile::NamedTempFile::new_in(".")?;
-            serde_json::to_writer(&mut file, &snapshot)?;
-            file.as_file().sync_all()?;
-            file.persist(path).map_err(|error| error.error)?;
-            Ok(())
-        };
-        let _ = write();
+    // Fire-and-forget: snapshot and fsync run on blocking threads, coalesced by
+    // dirty flag and serialized with account reset via the shared write gate.
+    pub fn save(self: &Arc<Self>, path: &Path) {
+        if self.dirty.load(Ordering::Relaxed) {
+            drop(self.spawn_save(path));
+        }
+    }
+
+    fn spawn_save(self: &Arc<Self>, path: &Path) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            this.gate.write_if_current(this.epoch, || {
+                let snapshot: Vec<(PeerId, PeerRef)> = {
+                    let peers = this.peers.lock().unwrap();
+                    if !this.dirty.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    this.dirty.store(false, Ordering::Relaxed);
+                    peers
+                        .iter()
+                        .map(|(id, reference)| (*id, *reference))
+                        .collect()
+                };
+                if write_json_file(&path, &snapshot).is_err() {
+                    this.dirty.store(true, Ordering::Relaxed);
+                }
+            });
+        })
     }
 }
 
@@ -209,6 +270,22 @@ fn lookup_error(error: InvocationError) -> Error {
     error.into()
 }
 
+fn peer_rpc_error(error: InvocationError) -> Error {
+    if let InvocationError::Rpc(rpc) = &error
+        && matches!(
+            rpc.name.as_str(),
+            "PEER_ID_INVALID"
+                | "USER_ID_INVALID"
+                | "CHANNEL_INVALID"
+                | "CHANNEL_PRIVATE"
+                | "CHAT_ID_INVALID"
+        )
+    {
+        return Error::new(StalePeerRef);
+    }
+    lookup_error(error)
+}
+
 async fn find_peer(client: &Client, index: &PeerIndex, target: &str) -> Result<Peer> {
     if let Some(name) = target.strip_prefix('@') {
         ensure!(username(name), NeedsLink);
@@ -276,13 +353,13 @@ async fn check_user(client: &Client, reference: PeerRef) -> Result<()> {
             id: reference.into(),
         })
         .await
-        .map_err(lookup_error)?;
+        .map_err(peer_rpc_error)?;
     let tl::enums::UserFull::Full(user) = result.full_user;
     ensure!(
         !user.noforwards_my_enabled && !user.noforwards_peer_enabled,
         "此聊天限制保存媒体。"
     );
-    ensure!(PeerId::user(user.id) == Some(reference.id), NeedsLink);
+    ensure!(PeerId::user(user.id) == Some(reference.id), StalePeerRef);
     Ok(())
 }
 
@@ -301,7 +378,7 @@ async fn fetch_media(
                 id: vec![mid],
             })
             .await
-            .map_err(lookup_error)?;
+            .map_err(peer_rpc_error)?;
         for story in result.stories {
             if let tl::enums::StoryItem::Item(item) = story
                 && item.id == mid
@@ -323,7 +400,7 @@ async fn fetch_media(
             {
                 None
             }
-            Err(error) => return Err(lookup_error(error)),
+            Err(error) => return Err(peer_rpc_error(error)),
         }
     } else {
         None
@@ -341,20 +418,59 @@ async fn fetch_media(
         }
     }
 
-    // Album containers can carry the first item's message ID. Only recover by
-    // exact media ID within this peer, never by filename or proximity.
+    // Album items share consecutive message IDs near the anchor. Fetch one
+    // bounded neighborhood in a single RPC, then a bounded recent window
+    // (covering media-only locators with mid == 0 or non-adjacent grouping).
     let wanted = expected.ok_or(NeedsLink)?;
-    let mut recent = client.iter_messages(peer);
-    while let Some(candidate) = recent.next().await.map_err(lookup_error)? {
-        if let tl::enums::Message::Message(item) = candidate.raw
-            && PeerId::from(&item.peer_id) == peer.id
-            && item.media.as_ref().and_then(media_id) == Some(wanted)
+    if mid > 0 {
+        let ids: Vec<i32> = (-10..=10)
+            .filter_map(|delta| mid.checked_add(delta).filter(|&id| id > 0))
+            .collect();
+        for candidate in client
+            .get_messages_by_id(peer, &ids)
+            .await
+            .map_err(peer_rpc_error)?
+            .into_iter()
+            .flatten()
         {
-            check_message(peer.id, item.noforwards, item.ttl_period)?;
-            return media_info(item.media.ok_or(NeedsLink)?, expected, kind);
+            if let Some(media) =
+                match_media_candidate(&candidate.raw, peer.id, wanted, expected, kind)?
+            {
+                return Ok(media);
+            }
+        }
+    }
+    let mut recent = client.iter_messages(peer).limit(RECOVERY_SCAN_LIMIT);
+    while let Some(candidate) = recent.next().await.map_err(peer_rpc_error)? {
+        if let Some(media) = match_media_candidate(&candidate.raw, peer.id, wanted, expected, kind)?
+        {
+            return Ok(media);
         }
     }
     bail!(NeedsLink)
+}
+
+fn match_media_candidate(
+    raw: &tl::enums::Message,
+    peer_id: PeerId,
+    wanted: i64,
+    expected: Option<i64>,
+    kind: &str,
+) -> Result<Option<Media>> {
+    let tl::enums::Message::Message(item) = raw else {
+        return Ok(None);
+    };
+    if PeerId::from(&item.peer_id) != peer_id
+        || item.media.as_ref().and_then(media_id) != Some(wanted)
+    {
+        return Ok(None);
+    }
+    check_message(peer_id, item.noforwards, item.ttl_period)?;
+    Ok(Some(media_info(
+        item.media.clone().ok_or(NeedsLink)?,
+        expected,
+        kind,
+    )?))
 }
 
 fn media_id(media: &MessageMedia) -> Option<i64> {
@@ -403,23 +519,32 @@ pub async fn resolve(client: &Client, index: &PeerIndex, locator: &Locator) -> R
             let (checked, fetched) = tokio::join!(check, fetch);
             match checked.and_then(|_| fetched) {
                 Ok(media) => return Ok(media),
-                Err(error) if error.is::<NeedsLink>() => index.forget(id),
+                Err(error) if error.is::<StalePeerRef>() => index.forget(id),
+                // Plain NeedsLink is a media/message mismatch at a valid peer;
+                // never forget the peer or repeat the media search for it.
                 Err(error) => return Err(error),
             }
         }
     }
-    let (peer, is_user) = peer_reference(client, index, locator).await?;
-    let check = async {
-        if is_user {
-            check_user(client, peer).await
-        } else {
-            Ok(())
-        }
-    };
-    let fetch = fetch_media(client, peer, locator, mid, expected, kind);
-    let (checked, fetched) = tokio::join!(check, fetch);
-    checked?;
-    fetched
+    let slow: Result<Media> = async {
+        let (peer, is_user) = peer_reference(client, index, locator).await?;
+        let check = async {
+            if is_user {
+                check_user(client, peer).await
+            } else {
+                Ok(())
+            }
+        };
+        let fetch = fetch_media(client, peer, locator, mid, expected, kind);
+        let (checked, fetched) = tokio::join!(check, fetch);
+        checked?;
+        fetched
+    }
+    .await;
+    match slow {
+        Err(error) if error.is::<StalePeerRef>() => Err(NeedsLink.into()),
+        other => other,
+    }
 }
 
 fn media_info(content: MessageMedia, expected: Option<i64>, kind: &str) -> Result<Media> {
@@ -575,6 +700,95 @@ mod tests {
             kind: "image".into(),
             story: false,
         }
+    }
+
+    #[tokio::test]
+    async fn peer_index_saves_only_dirty_changes_and_coalesces() -> Result<()> {
+        static GATE: WriteGate = WriteGate::new();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("peer-cache.json");
+        let index = Arc::new(PeerIndex::with_gate(&GATE));
+        index.spawn_save(&path).await.unwrap();
+        assert!(!path.exists());
+
+        let peer = PeerId::channel(123).unwrap().to_ambient_ref();
+        index.remember(peer);
+        assert!(index.dirty.load(Ordering::Relaxed));
+        index.save(&path);
+        index.save(&path); // queued duplicates coalesce under gate lock
+        index.spawn_save(&path).await.unwrap();
+        assert_eq!(PeerIndex::load(&path).get(peer.id), Some(peer));
+
+        index.remember(peer);
+        assert!(
+            !index.dirty.load(Ordering::Relaxed),
+            "unchanged insert is clean"
+        );
+        index.forget(PeerId::channel(999).unwrap());
+        assert!(
+            !index.dirty.load(Ordering::Relaxed),
+            "missing removal is clean"
+        );
+        index.forget(peer.id);
+        assert!(index.dirty.load(Ordering::Relaxed));
+        index.spawn_save(&path).await.unwrap();
+        assert_eq!(PeerIndex::load(&path).get(peer.id), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_index_invalidate_prevents_stale_resurrection() -> Result<()> {
+        static GATE: WriteGate = WriteGate::new();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("peer-cache.json");
+        let peer = PeerId::channel(321).unwrap().to_ambient_ref();
+
+        // Interleave live saves and invalidation; once both finish the file must
+        // stay deleted regardless of which side acquired the gate lock first.
+        for _ in 0..15 {
+            let index = Arc::new(PeerIndex::with_gate(&GATE));
+            index.remember(peer);
+            let h1 = index.spawn_save(&path);
+            let h2 = index.spawn_save(&path);
+            GATE.invalidate_with(|| {
+                let _ = std::fs::remove_file(&path);
+            });
+            let _ = tokio::join!(h1, h2);
+            assert!(!path.exists(), "stale save resurrected peer cache");
+        }
+
+        // An old PeerIndex handle still alive after logout/reset can never write.
+        let stale = Arc::new(PeerIndex::with_gate(&GATE));
+        stale.remember(peer);
+        GATE.invalidate_with(|| {
+            let _ = std::fs::remove_file(&path);
+        });
+        stale.spawn_save(&path).await.unwrap();
+        assert!(!path.exists());
+
+        // A fresh PeerIndex on the current epoch still saves normally.
+        let fresh = Arc::new(PeerIndex::with_gate(&GATE));
+        fresh.remember(peer);
+        fresh.spawn_save(&path).await.unwrap();
+        assert_eq!(PeerIndex::load(&path).get(peer.id), Some(peer));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_rpc_errors_are_distinguished_from_media_mismatches() {
+        let rpc = |code: i32, name: &str| {
+            InvocationError::Rpc(grammers_client::sender::RpcError {
+                code,
+                name: name.into(),
+                value: None,
+                caused_by: None,
+            })
+        };
+        let peer_err = peer_rpc_error(rpc(400, "CHANNEL_INVALID"));
+        assert!(peer_err.is::<StalePeerRef>() && !peer_err.is::<NeedsLink>());
+        let msg_err = lookup_error(rpc(400, "MSG_ID_INVALID"));
+        assert!(msg_err.is::<NeedsLink>() && !msg_err.is::<StalePeerRef>());
+        assert_eq!(RECOVERY_SCAN_LIMIT, 200);
     }
 
     #[test]

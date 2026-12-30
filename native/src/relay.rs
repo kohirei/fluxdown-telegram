@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fmt::Write as _,
     fs,
@@ -26,6 +26,7 @@ const MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 // Match resolve.js. A bounded GET must be entirely readable before its 206.
 pub(crate) const RANGE_WINDOW: u64 = 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(30 * 60);
+const MAX_CACHE_ROOTS: usize = 32;
 const MAX_WRITERS: usize = 16;
 const LOCK: &str = ".relay-lock";
 const CACHE_DIR: &str = ".fluxdown-telegram-cache";
@@ -39,6 +40,7 @@ pub struct CacheStats {
     bytes: u64,
     reclaimable: u64,
     removed: u64,
+    removed_files: usize,
     files: usize,
 }
 
@@ -184,6 +186,8 @@ fn open_cache_file(
 #[serde(rename_all = "camelCase")]
 struct StateFile {
     version: u32,
+    #[serde(default)]
+    roots: Vec<String>,
     partials: Vec<PartialRecord>,
 }
 
@@ -265,8 +269,22 @@ struct Partial {
 struct State {
     jobs: Mutex<HashMap<Arc<str>, Job>>,
     partials: Mutex<HashMap<MediaKey, Partial>>,
+    opening: Mutex<BTreeSet<PathBuf>>,
+    roots: Mutex<BTreeSet<PathBuf>>,
     state_path: PathBuf,
     persist_lock: Mutex<()>,
+}
+
+// A partial remains protected while it moves from the index to an active writer.
+struct OpeningCache<'a> {
+    state: &'a State,
+    path: PathBuf,
+}
+
+impl Drop for OpeningCache<'_> {
+    fn drop(&mut self) {
+        self.state.opening.lock().unwrap().remove(&self.path);
+    }
 }
 
 // Disjoint, merged byte ranges. A later range can be readable while the
@@ -370,22 +388,31 @@ impl State {
         }
     }
 
-    fn load(path: &Path) -> (HashMap<MediaKey, Partial>, bool) {
+    fn load(path: &Path) -> (HashMap<MediaKey, Partial>, BTreeSet<PathBuf>, bool) {
         let Ok(bytes) = fs::read(path) else {
-            return (HashMap::new(), false);
+            return (HashMap::new(), BTreeSet::new(), false);
         };
         let Ok(saved) = serde_json::from_slice::<StateFile>(&bytes) else {
-            return (HashMap::new(), true);
+            return (HashMap::new(), BTreeSet::new(), true);
         };
         if saved.version != STATE_VERSION {
-            return (HashMap::new(), true);
+            return (HashMap::new(), BTreeSet::new(), true);
         }
         let now_ms = unix_ms();
+        let mut roots: BTreeSet<PathBuf> = saved
+            .roots
+            .into_iter()
+            .filter_map(|root| cache_root(&root))
+            .take(MAX_CACHE_ROOTS)
+            .collect();
         let mut partials: HashMap<MediaKey, Partial> = HashMap::new();
         for record in saved.partials {
             let Some(root) = cache_root(&record.root) else {
                 continue;
             };
+            if roots.len() < MAX_CACHE_ROOTS || roots.contains(&root) {
+                roots.insert(root.clone());
+            }
             if !valid_cache_name(&record.file) || record.owner.len() > 256 {
                 continue;
             }
@@ -458,13 +485,14 @@ impl State {
                 partials.insert(record.key, partial);
             }
         }
-        (partials, true)
+        (partials, roots, true)
     }
 
     fn snapshot(
         &self,
         jobs: &HashMap<Arc<str>, Job>,
         partials: &HashMap<MediaKey, Partial>,
+        roots: Vec<String>,
     ) -> StateFile {
         let now_ms = unix_ms();
         let mut records: HashMap<MediaKey, PartialRecord> = HashMap::new();
@@ -566,16 +594,89 @@ impl State {
         });
         StateFile {
             version: STATE_VERSION,
+            roots,
             partials,
         }
     }
 
+    fn roots_snapshot(&self) -> Vec<String> {
+        self.roots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn remember_root(&self, root: PathBuf) -> bool {
+        let mut roots = self.roots.lock().unwrap();
+        roots.len() < MAX_CACHE_ROOTS && roots.insert(root)
+    }
+
+    // Hard-killed runs cannot drop active writers, leaving unindexed stream-*.part
+    // files. Reclaim only old, untracked regular files of our exact name pattern.
+    fn sweep_orphans(&self) -> CacheStats {
+        let roots: Vec<PathBuf> = self.roots.lock().unwrap().iter().cloned().collect();
+        let mut stats = CacheStats::default();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.take(4096).flatten() {
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(valid_cache_name) {
+                    continue;
+                }
+                // Do not follow symlinks; the age guard also protects fresh files
+                // belonging to another helper sharing this download directory.
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file()
+                    || !meta
+                        .modified()
+                        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= IDLE))
+                {
+                    continue;
+                }
+                let jobs = self.jobs.lock().unwrap();
+                let partials = self.partials.lock().unwrap();
+                let opening = self.opening.lock().unwrap();
+                if jobs.values().any(|job| job.file.path == path)
+                    || partials.values().any(|partial| partial.file.path == path)
+                    || opening.contains(&path)
+                {
+                    continue;
+                }
+                if fs::remove_file(&path).is_ok() {
+                    stats.removed += meta.len();
+                    stats.removed_files += 1;
+                    if stats.removed_files >= 256 {
+                        return stats;
+                    }
+                }
+            }
+        }
+        stats
+    }
+
     fn persist(&self) -> io::Result<()> {
         let _guard = self.persist_lock.lock().unwrap();
-        let jobs = self.jobs.lock().unwrap();
-        let partials = self.partials.lock().unwrap();
-        let snapshot = self.snapshot(&jobs, &partials);
+        let roots = self.roots_snapshot();
+        let snapshot = {
+            let jobs = self.jobs.lock().unwrap();
+            let partials = self.partials.lock().unwrap();
+            self.snapshot(&jobs, &partials, roots)
+        };
+        // Serialize/write/rename without holding jobs or partials, so HTTP
+        // lookups and cache queries never wait on disk I/O.
         write_state_file(&self.state_path, &snapshot)
+    }
+
+    async fn persist_async(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        let _ = task::spawn_blocking(move || state.persist()).await;
     }
 
     fn expire(&self, now: Instant) {
@@ -615,13 +716,17 @@ impl Relay {
         let legacy_root = legacy_root.to_owned();
         task::spawn_blocking(move || State::clean_legacy(&legacy_root)).await?;
         let state_path = state_dir.join(STATE_FILE);
-        let (partials, existed) = State::load(&state_path);
+        let (partials, roots, existed) = State::load(&state_path);
         let state = Arc::new(State {
             jobs: Mutex::new(HashMap::new()),
             partials: Mutex::new(partials),
+            opening: Mutex::default(),
+            roots: Mutex::new(roots),
             state_path,
             persist_lock: Mutex::new(()),
         });
+        let sweep_state = state.clone();
+        let _ = task::spawn_blocking(move || sweep_state.sweep_orphans()).await;
         if existed {
             let _ = state.persist();
         }
@@ -642,6 +747,16 @@ impl Relay {
 
     pub fn flush_state(&self) {
         let _ = self.state.persist();
+    }
+
+    pub fn register_cache_root(&self, save_dir: &Path) {
+        if !save_dir.is_absolute() {
+            return;
+        }
+        if self.state.remember_root(save_dir.join(CACHE_DIR)) {
+            let state = self.state.clone();
+            task::spawn_blocking(move || state.persist());
+        }
     }
 
     pub fn clear_partials(&self) {
@@ -689,6 +804,7 @@ impl Relay {
 
     pub fn cache_stats(&self, clear: bool) -> CacheStats {
         let mut stats = CacheStats::default();
+        let mut index_changed = false;
         // Finished writers may still be queued in FluxDown. Only failed transfers
         // with no live reader are disposable before the engine confirms delivery.
         {
@@ -698,15 +814,24 @@ impl Relay {
                 stats.bytes += job.available.borrow().bytes();
             }
         }
-        let mut removed = Vec::new();
         {
             let mut partials = self.state.partials.lock().unwrap();
             partials.retain(|_, partial| {
                 let idle = Arc::strong_count(&partial.file) == 1;
                 if clear && idle {
-                    stats.removed += partial.written;
-                    removed.push(partial.file.path.clone());
-                    return false;
+                    match fs::remove_file(&partial.file.path) {
+                        Ok(()) => {
+                            stats.removed += partial.written;
+                            stats.removed_files += 1;
+                            index_changed = true;
+                            return false;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            index_changed = true;
+                            return false;
+                        }
+                        Err(_) => {}
+                    }
                 }
                 stats.files += 1;
                 stats.bytes += partial.written;
@@ -716,11 +841,13 @@ impl Relay {
                 true
             });
         }
-        if !removed.is_empty() {
-            for path in removed {
-                let _ = fs::remove_file(path);
-            }
+        if index_changed {
             let _ = self.state.persist();
+        }
+        if clear {
+            let orphans = self.state.sweep_orphans();
+            stats.removed += orphans.removed;
+            stats.removed_files += orphans.removed_files;
         }
         stats
     }
@@ -761,7 +888,20 @@ impl Relay {
             );
         }
         let root = save_dir.join(CACHE_DIR);
-        let partial = media_key.and_then(|key| self.state.partials.lock().unwrap().remove(key));
+        self.state.remember_root(root.clone());
+        let (partial, opening) = media_key.map_or((None, None), |key| {
+            let mut partials = self.state.partials.lock().unwrap();
+            let partial = partials.remove(key);
+            let opening = partial.as_ref().map(|partial| {
+                let path = partial.file.path.clone();
+                self.state.opening.lock().unwrap().insert(path.clone());
+                OpeningCache {
+                    state: &self.state,
+                    path,
+                }
+            });
+            (partial, opening)
+        });
         let media = media_key.cloned();
         let mut bytes = [0; 24];
         getrandom::fill(&mut bytes).map_err(|e| anyhow!("无法生成中继密钥：{e}"))?;
@@ -813,8 +953,9 @@ impl Relay {
                 },
             );
         }
+        drop(opening);
         if media.is_some() {
-            let _ = self.state.persist();
+            self.state.persist_async().await;
         }
         Ok(Writer {
             file: File::from_std(file),
@@ -897,7 +1038,7 @@ impl Writer {
                 .is_none_or(|last| now.duration_since(last) >= PERSIST_INTERVAL)
             {
                 self.last_persist = Some(now);
-                let _ = self.relay.state.persist();
+                self.relay.state.persist_async().await;
             }
         }
         Ok(())
@@ -923,7 +1064,7 @@ impl Writer {
             self.finished = true;
         }
         if self.media.is_some() {
-            let _ = self.relay.state.persist();
+            self.relay.state.persist_async().await;
         }
         Ok(())
     }
@@ -935,8 +1076,8 @@ impl Drop for Writer {
             return;
         }
         let state = &self.relay.state;
-        let job = state.jobs.lock().unwrap().remove(&self.key);
-        let Some(job) = job else {
+        let mut jobs = state.jobs.lock().unwrap();
+        let Some(job) = jobs.remove(&self.key) else {
             return;
         };
         let mut ranges = BTreeMap::new();
@@ -981,6 +1122,7 @@ impl Drop for Writer {
                 }
             }
         }
+        drop(jobs);
         if !keep {
             delete_paths.push(job.file.path.clone());
         }
@@ -1011,7 +1153,10 @@ async fn listen(listener: TcpListener, state: Arc<State>, mut stop: watch::Recei
     loop {
         tokio::select! {
             _ = stop.changed() => return,
-            _ = sweep.tick() => state.expire(Instant::now()),
+            _ = sweep.tick() => {
+                state.expire(Instant::now());
+                state.sweep_orphans();
+            }
             _ = clients.join_next(), if !clients.is_empty() => {},
             incoming = listener.accept(), if clients.len() < 2 * 512 => {
                 match incoming {
@@ -1824,6 +1969,105 @@ mod tests {
             assert_eq!(relay.cache_stats(false).files, 0);
             assert_eq!(fs::read_dir(&cache)?.count(), 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn orphan_partial_sweep_skips_tracked_and_recent_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state_dir = root.path().join("state");
+        fs::create_dir(&state_dir)?;
+        let save = root.path().join("downloads");
+        fs::create_dir(&save)?;
+        let cache = save.join(CACHE_DIR);
+        fs::create_dir(&cache)?;
+
+        let media = MediaKey {
+            id: 81,
+            photo_size: None,
+            size: 9,
+        };
+        let old_time = std::time::SystemTime::now() - IDLE - Duration::from_secs(60);
+        let make_stale = |path: &Path| -> io::Result<()> {
+            fs::write(path, b"old")?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_times(fs::FileTimes::new().set_modified(old_time))
+        };
+
+        let relay = Relay::start(&root.path().join("legacy"), &state_dir).await?;
+        let mut writer = relay.resume("keep", &media, &save).await?;
+        writer.write(b"abc").await?;
+        writer.suspend(media);
+        let tracked_path = fs::read_dir(&cache)?
+            .flatten()
+            .next()
+            .map(|entry| entry.path())
+            .context("tracked partial missing")?;
+
+        let stale_part = cache.join("stream-0123456789abcdef01234567.part");
+        make_stale(&stale_part)?;
+        let fresh_part = cache.join("stream-fedcba9876543210fedcba98.part");
+        fs::write(&fresh_part, b"fresh")?;
+        let odd_part = cache.join("stream-nothex.part");
+        make_stale(&odd_part)?;
+        let unrelated = cache.join("keep.txt");
+        fs::write(&unrelated, b"user")?;
+
+        relay.state.sweep_orphans();
+        assert!(!stale_part.exists());
+        assert!(tracked_path.exists());
+        assert!(fresh_part.exists());
+        assert!(odd_part.exists());
+        assert!(unrelated.exists());
+        assert_eq!(relay.cache_stats(false).files, 1);
+
+        // Roots remembered from writers also persist so a later process cleans them.
+        assert!(
+            relay
+                .state
+                .roots_snapshot()
+                .contains(&cache.to_string_lossy().into_owned())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_clear_counts_orphans_without_removing_active_or_fresh_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let relay = Relay::start(&root.path().join("legacy"), root.path()).await?;
+        let mut writer = relay.create(10, root.path()).await?;
+        writer.write(b"open").await?;
+        let active_path = relay.state.jobs.lock().unwrap()[writer.key()]
+            .file
+            .path
+            .clone();
+        let cache = root.path().join(CACHE_DIR);
+        let orphan = cache.join("stream-0123456789abcdef01234567.part");
+        let empty = cache.join("stream-111111111111111111111111.part");
+        let recent = cache.join("stream-fedcba9876543210fedcba98.part");
+        let unrelated = cache.join("keep.txt");
+        fs::write(&orphan, b"orphan")?;
+        fs::write(&empty, b"")?;
+        fs::write(&recent, b"recent")?;
+        fs::write(&unrelated, b"keep")?;
+        let old_time = SystemTime::now() - IDLE - Duration::from_secs(60);
+        for path in [&active_path, &orphan, &empty, &unrelated] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_times(fs::FileTimes::new().set_modified(old_time))?;
+        }
+
+        let stats = relay.cache_stats(true);
+        assert_eq!((stats.removed_files, stats.removed), (2, 6));
+        assert!(!orphan.exists());
+        assert!(!empty.exists());
+        assert!(active_path.exists());
+        assert!(recent.exists());
+        assert!(unrelated.exists());
+        assert_eq!(relay.cache_stats(true).removed_files, 0);
         Ok(())
     }
 

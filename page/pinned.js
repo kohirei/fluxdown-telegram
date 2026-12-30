@@ -24,10 +24,17 @@
     const mid = pinned?.dataset.mid;
     if (!mid) return;
     const peer = pinned.dataset.peerId;
-    const candidates = Array.from(document.querySelectorAll(".bubble audio-element")).filter(
-      node => node.dataset.mid === mid && (!peer || node.closest("[data-peer-id]")?.dataset.peerId === peer)
-    );
-    const entry = candidates.length === 1 ? candidates[0] : candidates.find(node => node.audio && !node.audio.paused);
+    const selector = `.bubble audio-element[data-mid="${CSS.escape(mid)}"]`;
+    let first;
+    let playing;
+    let count = 0;
+    for (const node of document.querySelectorAll(selector)) {
+      if (peer && node.closest("[data-peer-id]")?.dataset.peerId !== peer) continue;
+      if (!count) first = node;
+      count++;
+      if (!playing && node.audio && !node.audio.paused) playing = node;
+    }
+    const entry = count === 1 ? first : playing;
     const media = entry?.audio;
     const url = getMediaSource(media);
     if (!url) return;

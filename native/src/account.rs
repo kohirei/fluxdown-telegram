@@ -19,8 +19,11 @@ use std::{
     collections::HashMap,
     fs,
     ops::Deref,
-    path::Path,
-    sync::{Arc, Mutex, atomic::AtomicU32},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -30,6 +33,19 @@ use tokio::{
 
 const ACCOUNT: &str = "account-rust.json";
 const POOL: &str = "dc-pool.json";
+static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn set_state_dir(dir: PathBuf) {
+    let _ = STATE_DIR.set(dir);
+}
+
+pub(crate) fn state_file(name: &str) -> PathBuf {
+    match STATE_DIR.get() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
 // A single MTProto connection is capped by its TCP window and server pacing.
 // Spread chunks over a few independent connections to the media DC instead.
 const MAX_DOWNLOAD_CONNECTIONS: usize = 4;
@@ -55,7 +71,7 @@ fn connection_params(proxy_url: Option<String>) -> ConnectionParams {
 type DcPool = HashMap<i32, Vec<DcOption>>;
 
 fn load_pool() -> DcPool {
-    let Ok(bytes) = fs::read(POOL) else {
+    let Ok(bytes) = fs::read(state_file(POOL)) else {
         return DcPool::new();
     };
     serde_json::from_slice::<Vec<(i32, Vec<DcOption>)>>(&bytes)
@@ -68,34 +84,95 @@ fn load_pool() -> DcPool {
         .unwrap_or_default()
 }
 
-fn save_pool(pool: &DcPool) {
+pub(crate) struct WriteGate {
+    lock: Mutex<()>,
+    epoch: AtomicU64,
+}
+
+impl WriteGate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            epoch: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn write_if_current<T>(&self, epoch: u64, write: impl FnOnce() -> T) -> Option<T> {
+        let _guard = self.lock.lock().unwrap();
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return None;
+        }
+        Some(write())
+    }
+
+    pub(crate) fn invalidate_with<T>(&self, cleanup: impl FnOnce() -> T) -> T {
+        let _guard = self.lock.lock().unwrap();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        cleanup()
+    }
+}
+
+pub(crate) static ACCOUNT_GATE: WriteGate = WriteGate::new();
+
+pub(crate) fn write_json_file<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn write_pool_snapshot(
+    gate: &WriteGate,
+    epoch: u64,
+    path: &Path,
+    snapshot: &[(i32, Vec<DcOption>)],
+) -> bool {
+    gate.write_if_current(epoch, || write_json_file(path, &snapshot).is_ok())
+        .unwrap_or(false)
+}
+
+async fn save_pool(epoch: u64, pool: &DcPool) {
     let snapshot: Vec<(i32, Vec<DcOption>)> = pool
         .iter()
         .map(|(dc_id, options)| (*dc_id, options.clone()))
         .collect();
-    let write = || -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(".")?;
-        serde_json::to_writer(&mut file, &snapshot)?;
-        file.as_file().sync_all()?;
-        file.persist(POOL).map_err(|error| error.error)?;
-        Ok(())
-    };
-    // Best effort: a read-only or full data directory must not fail downloads.
-    let _ = write();
+    // Best effort: never stall async workers, and never write for a session
+    // that was invalidated by login/logout/reset while the write was pending.
+    let pool_path = state_file(POOL);
+    let _ = tokio::task::spawn_blocking(move || {
+        write_pool_snapshot(&ACCOUNT_GATE, epoch, &pool_path, &snapshot)
+    })
+    .await;
 }
 
-pub fn clear_pool_cache() {
-    let _ = fs::remove_file(POOL);
+pub fn invalidate_account_files() {
+    ACCOUNT_GATE.invalidate_with(|| {
+        let _ = fs::remove_file(state_file(POOL));
+        let _ = fs::remove_file(state_file(crate::lookup::PEER_CACHE));
+    });
 }
 
 pub struct Connection {
     pub client: Client,
     pub route: Route,
     api_id: i32,
+    epoch: u64,
     session: Arc<MemorySession>,
     _transport: Transport,
     dc_pool: Mutex<DcPool>,
     pools: Mutex<HashMap<i32, Vec<Arc<DownloadClients>>>>,
+    // Serializes cold pool builds per DC so concurrent downloads and prewarm
+    // never export/import duplicate authorizations for the same target DC.
+    pool_builds: Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>,
     // Two transfers to the same DC can lease distinct clients backed by the
     // same saved authorizations. Share the limits even while leases overlap.
     slots: Mutex<HashMap<i32, Arc<[DownloadSlot; MAX_DOWNLOAD_CONNECTIONS]>>>,
@@ -104,11 +181,12 @@ pub struct Connection {
 pub struct DownloadClients {
     primary: Client,
     forks: Vec<ForkClient>,
+    broken: AtomicBool,
 }
 
 pub struct DownloadSlot {
     pub slow: AtomicU32,
-    pub capacity: Semaphore,
+    pub capacity: Arc<Semaphore>,
     pub cooldown: Cooldown,
 }
 
@@ -116,7 +194,7 @@ impl Default for DownloadSlot {
     fn default() -> Self {
         Self {
             slow: AtomicU32::new(0),
-            capacity: Semaphore::new(MAX_PER_CONNECTION),
+            capacity: Arc::new(Semaphore::new(MAX_PER_CONNECTION)),
             cooldown: Cooldown::default(),
         }
     }
@@ -148,17 +226,15 @@ impl DownloadClients {
 }
 
 pub struct ClientLease {
-    clients: Option<Arc<DownloadClients>>,
+    clients: Arc<DownloadClients>,
     slots: Arc<[DownloadSlot; MAX_DOWNLOAD_CONNECTIONS]>,
-    connection: Arc<Connection>,
-    dc_id: i32,
 }
 
 impl Deref for ClientLease {
     type Target = DownloadClients;
 
     fn deref(&self) -> &DownloadClients {
-        self.clients.as_ref().expect("client lease is active")
+        &self.clients
     }
 }
 
@@ -168,20 +244,7 @@ impl ClientLease {
     }
 
     pub fn discard(&mut self) {
-        self.clients = None;
-    }
-}
-
-impl Drop for ClientLease {
-    fn drop(&mut self) {
-        let Some(clients) = self.clients.take() else {
-            return;
-        };
-        let mut pools = self.connection.pools.lock().unwrap();
-        let list = pools.entry(self.dc_id).or_default();
-        if list.len() < 2 {
-            list.push(clients);
-        }
+        self.clients.broken.store(true, Ordering::Relaxed);
     }
 }
 
@@ -192,7 +255,7 @@ impl Drop for Connection {
 }
 
 pub fn saved() -> bool {
-    Path::new(ACCOUNT).is_file()
+    state_file(ACCOUNT).is_file()
 }
 
 impl Connection {
@@ -219,10 +282,12 @@ impl Connection {
                 client: Client::new(handle),
                 route,
                 api_id,
+                epoch: ACCOUNT_GATE.epoch(),
                 session,
                 _transport: transport,
                 dc_pool: Mutex::new(DcPool::new()),
                 pools: Mutex::new(HashMap::new()),
+                pool_builds: Mutex::new(HashMap::new()),
                 slots: Mutex::new(HashMap::new()),
             },
             updates,
@@ -269,6 +334,7 @@ impl Connection {
             return Ok(DownloadClients {
                 primary: self.client.clone(),
                 forks: Vec::new(),
+                broken: AtomicBool::new(false),
             });
         }
         let saved = self
@@ -388,11 +454,12 @@ impl Connection {
             }
         };
         if let Some(pool) = snapshot {
-            save_pool(&pool);
+            save_pool(self.epoch, &pool).await;
         }
         Ok(DownloadClients {
             primary: self.client.clone(),
             forks: fork_clients,
+            broken: AtomicBool::new(false),
         })
     }
 
@@ -403,13 +470,10 @@ impl Connection {
             return true;
         }
         let count = parallelism.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
-        if self
-            .pools
-            .lock()
-            .unwrap()
-            .get(&dc_id)
-            .is_some_and(|list| list.iter().any(|clients| clients.len() >= count))
-        {
+        if self.pools.lock().unwrap().get(&dc_id).is_some_and(|list| {
+            list.iter()
+                .any(|clients| !clients.broken.load(Ordering::Relaxed) && clients.len() >= count)
+        }) {
             return true;
         }
         let primary_key = self
@@ -435,6 +499,17 @@ impl Connection {
         forks >= count.saturating_sub(1)
     }
 
+    // Concurrent leases share the same healthy pool Arc; connection slots and
+    // their semaphores are shared per DC so physical connection limits hold.
+    fn find_cached_clients(&self, dc_id: i32, count: usize) -> Option<Arc<DownloadClients>> {
+        let pools = self.pools.lock().unwrap();
+        pools.get(&dc_id).and_then(|list| {
+            list.iter()
+                .find(|clients| !clients.broken.load(Ordering::Relaxed) && clients.len() >= count)
+                .cloned()
+        })
+    }
+
     pub async fn acquire_clients(
         self: &Arc<Self>,
         dc_id: i32,
@@ -445,17 +520,35 @@ impl Connection {
         } else {
             parallelism.clamp(1, MAX_DOWNLOAD_CONNECTIONS)
         };
-        let cached = {
-            let mut pools = self.pools.lock().unwrap();
-            pools.get_mut(&dc_id).and_then(|list| {
-                list.iter()
-                    .position(|clients| clients.len() >= count)
-                    .map(|index| list.remove(index))
-            })
-        };
-        let clients = match cached {
+        let clients = match self.find_cached_clients(dc_id, count) {
             Some(clients) => clients,
-            None => Arc::new(self.build_clients(dc_id, count).await?),
+            None => {
+                let build_lock = self
+                    .pool_builds
+                    .lock()
+                    .unwrap()
+                    .entry(dc_id)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone();
+                let _guard = build_lock.lock().await;
+                match self.find_cached_clients(dc_id, count) {
+                    Some(clients) => clients,
+                    None => {
+                        let built = Arc::new(self.build_clients(dc_id, count).await?);
+                        {
+                            let mut pools = self.pools.lock().unwrap();
+                            let list = pools.entry(dc_id).or_default();
+                            list.retain(|c| !c.broken.load(Ordering::Relaxed));
+                            if list.len() >= 2 {
+                                list[0] = built.clone();
+                            } else {
+                                list.push(built.clone());
+                            }
+                        }
+                        built
+                    }
+                }
+            }
         };
         let slots = self
             .slots
@@ -464,17 +557,15 @@ impl Connection {
             .entry(dc_id)
             .or_insert_with(|| Arc::new(std::array::from_fn(|_| DownloadSlot::default())))
             .clone();
-        Ok(ClientLease {
-            clients: Some(clients),
-            slots,
-            connection: Arc::clone(self),
-            dc_id,
-        })
+        Ok(ClientLease { clients, slots })
     }
 
     // Reconnect pools saved from previous runs in the background after account
     // verification so the first media click finds open media-DC connections.
     pub async fn prewarm(self: &Arc<Self>) {
+        if self.epoch != ACCOUNT_GATE.epoch() {
+            return;
+        }
         let home_id = self.session.home_dc_id().ok();
         let dcs: Vec<i32> = self
             .dc_pool
@@ -485,9 +576,15 @@ impl Connection {
             .filter(|dc_id| Some(*dc_id) != home_id)
             .collect();
         for dc_id in dcs {
+            if self.epoch != ACCOUNT_GATE.epoch() {
+                return;
+            }
             let Ok(mut lease) = self.acquire_clients(dc_id, MAX_DOWNLOAD_CONNECTIONS).await else {
                 continue;
             };
+            if self.epoch != ACCOUNT_GATE.epoch() {
+                return;
+            }
             let futs: Vec<_> = (0..lease.len())
                 .map(|index| {
                     let client = lease.get(index);
@@ -509,7 +606,7 @@ impl Connection {
     }
 
     pub async fn restore(route: Route) -> Result<Self> {
-        let bytes = fs::read(ACCOUNT).context("请先在 Telegram 推流中登录。")?;
+        let bytes = fs::read(state_file(ACCOUNT)).context("请先在 Telegram 推流中登录。")?;
         let account: Account = serde_json::from_slice(&bytes).context("本机会话文件损坏。")?;
         let home_id = account.home.id;
         let (connection, _) = Self::open(route, account.api_id, Some(account.home)).await?;
@@ -605,11 +702,41 @@ fn login_update(update: UpdatesLike) -> bool {
     }
 }
 
-pub async fn login(route: Route, mut inbox: Inbox) -> Result<()> {
+fn persist_new_session(
+    gate: &WriteGate,
+    account_path: &Path,
+    pool_path: &Path,
+    peer_path: &Path,
+    account: &Account,
+) -> Result<()> {
+    gate.invalidate_with(|| {
+        // Keep the previous session and its DC pool intact unless the
+        // replacement session is fully written and synced first. Bumping the
+        // epoch also invalidates pool snapshots from the previous session.
+        let written = write_json_file(account_path, account);
+        if written.is_ok() {
+            let _ = fs::remove_file(pool_path);
+            let _ = fs::remove_file(peer_path);
+        }
+        written
+    })
+    .context("无法保存会话，请在 Telegram 设备列表中检查本次授权。")
+}
+
+pub async fn login(route: Route, mut inbox: Inbox) -> Result<Connection> {
     if saved() {
-        let connection = Connection::restore(route.clone()).await?;
-        if connection.client.is_authorized().await? {
-            return Ok(());
+        let connection = Connection::restore(route.clone())
+            .await
+            .context("暂时无法恢复本机会话，请检查代理；本机会话已保留。")?;
+        match connection.client.is_authorized().await {
+            Ok(true) => return Ok(connection),
+            Ok(false) => {}
+            Err(error) => {
+                let (message, expired) = crate::errors::describe(&anyhow::Error::new(error));
+                if !expired {
+                    bail!("{message}");
+                }
+            }
         }
     }
     println!("{}", json!({"id":"login", "type":"credentials"}));
@@ -620,7 +747,7 @@ pub async fn login(route: Route, mut inbox: Inbox) -> Result<()> {
         api_id > 0 && hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "应用信息格式错误。"
     );
-    let (connection, updates) = Connection::open(route, api_id, None).await?;
+    let (mut connection, updates) = Connection::open(route, api_id, None).await?;
     connection
         .authorize(api_id, hash, updates, &mut inbox)
         .await?;
@@ -629,21 +756,188 @@ pub async fn login(route: Route, mut inbox: Inbox) -> Result<()> {
         .dc_option(connection.session.home_dc_id()?)?
         .context("无法保存登录状态。")?;
     ensure!(home.auth_key.is_some(), "无法保存登录状态。");
-    clear_pool_cache();
-    let mut file = tempfile::NamedTempFile::new_in(".")?;
-    serde_json::to_writer(&mut file, &Account { api_id, home })?;
-    file.as_file().sync_all()?;
-    file.persist(ACCOUNT)
-        .context("无法保存会话，请在 Telegram 设备列表中检查本次授权。")?;
-    Ok(())
+    let account = Account { api_id, home };
+    let account_path = state_file(ACCOUNT);
+    let pool_path = state_file(POOL);
+    let peer_path = state_file(crate::lookup::PEER_CACHE);
+    tokio::task::spawn_blocking(move || {
+        persist_new_session(
+            &ACCOUNT_GATE,
+            &account_path,
+            &pool_path,
+            &peer_path,
+            &account,
+        )
+    })
+    .await
+    .context("无法保存会话，请在 Telegram 设备列表中检查本次授权。")??;
+    connection.epoch = ACCOUNT_GATE.epoch();
+    Ok(connection)
 }
 
 pub fn reset() -> Result<()> {
-    clear_pool_cache();
-    match fs::remove_file(ACCOUNT) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("无法清除本机会话文件。"),
+    ACCOUNT_GATE.invalidate_with(|| {
+        match fs::remove_dir_all(state_file("migration-archive")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("无法清除旧版会话备份。"),
+        }
+        let _ = fs::remove_file(state_file(POOL));
+        let _ = fs::remove_file(state_file(crate::lookup::PEER_CACHE));
+        match fs::remove_file(state_file(ACCOUNT)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("无法清除本机会话文件。"),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_client() -> Client {
+        let session = Arc::new(MemorySession::default());
+        let SenderPool { handle, .. } =
+            SenderPool::with_configuration(session, 12345, connection_params(None));
+        // runner is never spawned: no sockets or network tasks are created.
+        Client::new(handle)
+    }
+
+    async fn dummy_pool(forks: usize) -> DownloadClients {
+        let mut list = Vec::new();
+        for _ in 0..forks {
+            list.push(ForkClient {
+                client: dummy_client(),
+                _transport: Route::Direct.transport().await.unwrap(),
+            });
+        }
+        DownloadClients {
+            primary: dummy_client(),
+            forks: list,
+            broken: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_leases_share_healthy_pool_and_discard_isolates_it() -> Result<()> {
+        let session = Arc::new(MemorySession::default());
+        session.set_home_dc_id(2).await?;
+        let transport = Route::Direct.transport().await?;
+        let conn = Arc::new(Connection {
+            client: dummy_client(),
+            route: Route::Direct,
+            api_id: 12345,
+            epoch: ACCOUNT_GATE.epoch(),
+            session,
+            _transport: transport,
+            dc_pool: Mutex::new(DcPool::new()),
+            pools: Mutex::new(HashMap::new()),
+            pool_builds: Mutex::new(HashMap::new()),
+            slots: Mutex::new(HashMap::new()),
+        });
+        let shared = Arc::new(dummy_pool(3).await);
+        conn.pools.lock().unwrap().insert(4, vec![shared.clone()]);
+
+        let first = conn.acquire_clients(4, 4).await?;
+        let second = conn.acquire_clients(4, 4).await?;
+        assert!(Arc::ptr_eq(&first.clients, &second.clients));
+        assert!(Arc::ptr_eq(&shared, &first.clients));
+        assert!(Arc::ptr_eq(
+            &first.slots[0].capacity,
+            &second.slots[0].capacity
+        ));
+        drop(first);
+        assert!(Arc::ptr_eq(
+            &conn.find_cached_clients(4, 4).unwrap(),
+            &second.clients
+        ));
+
+        let mut second = second;
+        second.discard();
+        assert!(conn.find_cached_clients(4, 4).is_none());
+        assert!(!conn.clients_available(4, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_session_cleans_old_pool_only_after_successful_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gate = WriteGate::new();
+        let account_path = dir.path().join("account-rust.json");
+        let pool_path = dir.path().join("dc-pool.json");
+        let peer_path = dir.path().join("peer-cache.json");
+        fs::write(&account_path, b"old-session")?;
+        fs::write(&pool_path, b"old-pool")?;
+        fs::write(&peer_path, b"old-peers")?;
+
+        // A failed atomic write must leave the old session and pool untouched.
+        let blocked_account = dir.path().join("blocked");
+        fs::create_dir(&blocked_account)?;
+        let old_account: Account = serde_json::from_value(serde_json::json!({
+            "api_id": 12345,
+            "home": { "id": 2, "ipv4": "127.0.0.1:443", "ipv6": "[::1]:443", "auth_key": "11".repeat(256) }
+        }))?;
+        let initial_epoch = gate.epoch();
+        assert!(
+            persist_new_session(
+                &gate,
+                &blocked_account,
+                &pool_path,
+                &peer_path,
+                &old_account,
+            )
+            .is_err()
+        );
+        assert_eq!(gate.epoch(), initial_epoch + 1);
+        assert!(!write_pool_snapshot(&gate, initial_epoch, &pool_path, &[]));
+        assert_eq!(fs::read(&account_path)?, b"old-session");
+        assert_eq!(fs::read(&pool_path)?, b"old-pool");
+        assert_eq!(fs::read(&peer_path)?, b"old-peers");
+
+        persist_new_session(&gate, &account_path, &pool_path, &peer_path, &old_account)?;
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&account_path)?)?;
+        assert_eq!(saved["api_id"], 12345);
+        assert!(!pool_path.exists());
+        assert!(!peer_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pool_snapshot_write_respects_invalidate_gate() -> Result<()> {
+        static GATE: WriteGate = WriteGate::new();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dc-pool.json");
+        let snapshot: Vec<(i32, Vec<DcOption>)> = vec![(4, Vec::new())];
+
+        for _ in 0..20 {
+            assert!(write_pool_snapshot(&GATE, GATE.epoch(), &path, &snapshot));
+            let old_epoch = GATE.epoch();
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let path = path.clone();
+                let snapshot = snapshot.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    write_pool_snapshot(&GATE, old_epoch, &path, &snapshot)
+                }));
+            }
+            GATE.invalidate_with(|| {
+                let _ = fs::remove_file(&path);
+            });
+            for handle in handles {
+                handle.await?;
+            }
+            assert!(!path.exists(), "stale pool writer resurrected dc-pool.json");
+        }
+
+        assert!(!write_pool_snapshot(
+            &GATE,
+            GATE.epoch() - 1,
+            &path,
+            &snapshot
+        ));
+        assert!(write_pool_snapshot(&GATE, GATE.epoch(), &path, &snapshot));
+        Ok(())
     }
 }
 
@@ -657,7 +951,6 @@ pub async fn logout(route: Route) -> Result<()> {
                 .await
                 .context("注销失败，已保留本机会话，请稍后重试。")?;
         }
-        reset()?;
     }
-    Ok(())
+    reset()
 }

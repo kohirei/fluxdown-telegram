@@ -79,7 +79,7 @@
     }
     let row = rowInfo(node || root);
     if (!story && !pinned && !chatContext) {
-      const current = webK ? viewerTarget() : sourceRow(node?.closest(".MediaViewerSlide--active"), url);
+      const current = webK ? (row.mid ? undefined : viewerTarget()) : sourceRow(node?.closest(".MediaViewerSlide--active"), url);
       if (!row.mid && current && (!mediaId || !current.mediaId || current.mediaId === mediaId)) row = current;
       if (!row.mid && mediaPattern.test(mediaId)) {
         const rows = document.querySelectorAll(`[data-doc-id="${mediaId}"], [data-photo-id="${mediaId}"]`);

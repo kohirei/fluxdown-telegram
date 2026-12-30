@@ -4,7 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional_with_sizes},
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
     time::timeout,
@@ -81,7 +81,7 @@ impl Route {
                         let route = route.clone();
                         tasks.spawn(async move {
                             if let Ok(Ok(mut remote)) = timeout(Duration::from_secs(15), handshake(&mut local, &route.0, &route.1)).await {
-                                let _ = copy_bidirectional(&mut local, &mut remote).await;
+                                let _ = copy_bidirectional_with_sizes(&mut local, &mut remote, 32 * 1024, 32 * 1024).await;
                             }
                         });
                     }
@@ -109,7 +109,7 @@ async fn handshake(local: &mut TcpStream, route: &Route, password: &str) -> Resu
     ensure!(request[..4] == [5, 1, 0, 1]);
     let target = Ipv4Addr::new(request[4], request[5], request[6], request[7]);
     let port = u16::from_be_bytes([request[8], request[9]]);
-    let remote = match route {
+    let (remote, extra) = match route {
         Route::Http {
             addr,
             port: proxy_port,
@@ -119,15 +119,22 @@ async fn handshake(local: &mut TcpStream, route: &Route, password: &str) -> Resu
                 format!("CONNECT {target}:{port} HTTP/1.1\r\nHost: {target}:{port}\r\n\r\n");
             remote.write_all(request.as_bytes()).await?;
             let mut header = Vec::with_capacity(256);
-            while !header.ends_with(b"\r\n\r\n") {
+            let mut chunk = [0u8; 128];
+            let header_end = loop {
+                if let Some(end) = http_header_end(&header) {
+                    break end;
+                }
                 ensure!(header.len() < 8192);
-                header.push(remote.read_u8().await?);
-            }
+                let limit = (8192 - header.len()).min(chunk.len());
+                let n = remote.read(&mut chunk[..limit]).await?;
+                ensure!(n > 0);
+                header.extend_from_slice(&chunk[..n]);
+            };
             ensure!(
                 matches!(header.get(..12), Some(b"HTTP/1.1 200" | b"HTTP/1.0 200"))
-                    && matches!(header[12], b' ' | b'\r')
+                    && matches!(header.get(12).copied(), Some(b' ' | b'\r'))
             );
-            remote
+            (remote, header[header_end..].to_vec())
         }
         Route::Socks4 { addr, port } => {
             let mut remote = TcpStream::connect((addr.as_str(), *port)).await?;
@@ -139,12 +146,19 @@ async fn handshake(local: &mut TcpStream, route: &Route, password: &str) -> Resu
             let mut reply = [0; 8];
             remote.read_exact(&mut reply).await?;
             ensure!(reply[..2] == [0, 90]);
-            remote
+            (remote, Vec::new())
         }
         _ => anyhow::bail!("invalid adapter"),
     };
     local.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    if !extra.is_empty() {
+        local.write_all(&extra).await?;
+    }
     Ok(remote)
+}
+
+fn http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 #[cfg(test)]
@@ -231,6 +245,96 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn http_header_end_finds_delimiter_across_every_split() {
+        let mut head = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        head.extend(std::iter::repeat_n(b'a', 300));
+        head.extend_from_slice(b"\r\n\r\n");
+        let end = head.len();
+        let tail = b"PAYLOAD";
+        let mut full = head.clone();
+        full.extend_from_slice(tail);
+
+        for prefix in 0..end {
+            assert_eq!(
+                http_header_end(&full[..prefix]),
+                None,
+                "prefix len {prefix}"
+            );
+        }
+        assert_eq!(http_header_end(&full[..end]), Some(end));
+        assert_eq!(http_header_end(&full), Some(end));
+        assert_eq!(&full[http_header_end(&full).unwrap()..], tail);
+
+        // Simulate chunked socket reads of varying sizes with tunnel bytes attached.
+        for step in [1, 3, 17, 127, 128, 129, 512] {
+            let mut buf = Vec::new();
+            let mut found_at = None;
+            for piece in full.chunks(step) {
+                buf.extend_from_slice(piece);
+                if let Some(found) = http_header_end(&buf) {
+                    assert_eq!(found, end);
+                    assert_eq!(found_at.get_or_insert(found), &end);
+                    assert!(tail.starts_with(&buf[found..]));
+                }
+            }
+            assert_eq!(found_at, Some(end));
+            assert_eq!(buf, full);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_bytes_after_headers_are_never_dropped() -> Result<()> {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let route = Route::Http {
+            addr: "127.0.0.1".into(),
+            port: upstream.local_addr()?.port(),
+        };
+        let transport = route.transport().await?;
+        let (password, address) = transport
+            .url
+            .as_deref()
+            .unwrap()
+            .strip_prefix("socks5://tg:")
+            .unwrap()
+            .split_once('@')
+            .unwrap();
+        let mut client = TcpStream::connect(address).await?;
+        client.write_all(b"\x05\x02\x00\x02\x01\x02tg\x20").await?;
+        client.write_all(password.as_bytes()).await?;
+        client
+            .write_all(&[5, 1, 0, 1, 192, 0, 2, 1, 1, 187])
+            .await?;
+        let (mut peer, _) = timeout(Duration::from_secs(2), upstream.accept()).await??;
+        let mut auth_replies = [0u8; 4];
+        timeout(Duration::from_secs(2), client.read_exact(&mut auth_replies)).await??;
+        assert_eq!(auth_replies, [5, 2, 1, 0]);
+        let expected_connect = b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\n\r\n";
+        let mut request = vec![0u8; expected_connect.len()];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut request)).await??;
+        assert_eq!(&request, expected_connect);
+
+        // One write containing both the HTTP response and first tunnel bytes.
+        peer.write_all(b"HTTP/1.1 200 OK\r\nX-Proxy: yes\r\n\r\nEARLY-TUNNEL")
+            .await?;
+        let mut reply = [0u8; 10];
+        timeout(Duration::from_secs(2), client.read_exact(&mut reply)).await??;
+        assert_eq!(reply, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut early = [0u8; 12];
+        timeout(Duration::from_secs(2), client.read_exact(&mut early)).await??;
+        assert_eq!(&early, b"EARLY-TUNNEL");
+
+        peer.write_all(b"MORE").await?;
+        let mut more = [0u8; 4];
+        timeout(Duration::from_secs(2), client.read_exact(&mut more)).await??;
+        assert_eq!(&more, b"MORE");
+        client.write_all(b"UP").await?;
+        let mut up = [0u8; 2];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut up)).await??;
+        assert_eq!(&up, b"UP");
         Ok(())
     }
 }

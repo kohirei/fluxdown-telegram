@@ -1,18 +1,19 @@
 import { View, PathBuilder, div } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState, Button, Progress, ProgressTrack, ProgressIndicator } from "gpui-base";
 import { Label } from "gpui-component";
-import { call, invoke, navigate, toast } from "fluxdown";
+import { call, invoke, navigate, toast, identity } from "fluxdown";
 import process from "process";
 import { exists, mkdir, readFile, writeFile, unlink, readdir, rename } from "fs/promises";
 import { createHash } from "crypto";
-import { join, dirname } from "path";
+import { join, dirname, basename } from "path";
 import { homedir } from "os";
 
 const RELAY_PORT = 47836;
-const WINDOWS = process.platform === "win32";
+// GPUI Shell exposes Rust's platform names; Node-compatible hosts use win32/darwin.
+const WINDOWS = process.platform === "windows" || process.platform === "win32";
 const HELPER_NAME = WINDOWS ? "telegram-core.exe" : "telegram-core";
-const PLATFORM_LABEL = { win32: "Windows", linux: "Linux", darwin: "macOS" }[process.platform] || process.platform;
-const ARCH_LABEL = { x64: "x64", arm64: "arm64", ia32: "x86" }[process.arch] || process.arch;
+const PLATFORM_LABEL = WINDOWS ? "Windows" : { linux: "Linux", macos: "macOS", darwin: "macOS" }[process.platform] || process.platform;
+const ARCH_LABEL = { x86_64: "x64", aarch64: "arm64", x86: "x86", ia32: "x86" }[process.arch] || process.arch;
 
 // GPUI's Label overrides inherited ink, but only Label exposes static text to
 // Windows readers. Keep its accessible value out of layout and paint text once.
@@ -79,6 +80,16 @@ function resolveRoute(route) {
   return { type: protocol.replace(/(?:h|a)$/, ""), addr: match[2] || match[3], port: Number(match[4]) };
 }
 
+async function proxyRoute() {
+  let route;
+  try {
+    route = await call("daemon.config.proxyRoute", { url: "https://web.telegram.org/" });
+  } catch {
+    throw new Error("无法读取代理规则，请检查 FluxDown 版本和桌面连接。");
+  }
+  return resolveRoute(route);
+}
+
 async function downloadSettings() {
   let values;
   try {
@@ -113,6 +124,7 @@ const JOB_STATUS = {
   complete: "已完成", failed: "失败", discard: "已中止",
 };
 const COLUMNS = { progress: 156, status: 82, speed: 92, actions: 108 };
+const HISTORY_PAGE_SIZE = 50;
 
 function sampleSpeed(job, now) {
   if (job.phase !== "progress") return false;
@@ -177,6 +189,107 @@ async function stageHelper(source, workDir) {
   return target;
 }
 
+// Credentials and relay state live inside the host-managed workspace
+// (`<data_dir>/plugins-work/<encoded-identity>/relay`): host install, reinstall
+// and upgrade never touch it, while explicit uninstall removes the whole
+// workspace. Staged executables and cwd stay outside it so a running or
+// hard-killed process never holds a directory lock during uninstall deletion.
+const ACCOUNT_FILE = "account-rust.json";
+const STATE_FILES = ["dc-pool.json", "peer-cache.json", "relay-state.json", ACCOUNT_FILE];
+
+function encodeIdentity(value) {
+  let encoded = "";
+  for (const byte of new TextEncoder().encode(String(value || ""))) {
+    const literal = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) ||
+      (byte >= 0x61 && byte <= 0x7a) || byte === 0x2d;
+    encoded += literal ? String.fromCharCode(byte) : `_${byte.toString(16).padStart(2, "0")}`;
+  }
+  return encoded;
+}
+
+function workspaceBases(source) {
+  const bases = [];
+  const home = homedir();
+  const pkgDir = dirname(dirname(source));
+  // `<data_dir>/plugins/<identity>/bin/telegram-core(.exe)` -> `<data_dir>`.
+  if (basename(dirname(pkgDir)) === "plugins") bases.push(dirname(dirname(pkgDir)));
+  if (WINDOWS) {
+    bases.push(join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "FluxDown"));
+    bases.push(join(process.env.APPDATA || join(home, "AppData", "Roaming"), "FluxDown"));
+  } else if (process.platform === "linux") {
+    bases.push(join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "fluxdown"));
+  } else {
+    bases.push(join(home, "Library", "Application Support", "fluxdown"));
+  }
+  return [...new Set(bases)];
+}
+
+async function resolveStateDir(source) {
+  const probe = await invoke("workspaceProbe", {}).catch(() => null);
+  const token = probe?.token;
+  if (typeof token === "string" && /^[0-9a-f]{32}$/.test(token)) {
+    const folder = encodeIdentity(identity());
+    for (const base of workspaceBases(source)) {
+      const ws = join(base, "plugins-work", folder);
+      const value = await readFile(join(ws, "ws-probe"), "utf8").catch(() => null);
+      if (value === token) return join(ws, "relay");
+    }
+  }
+  throw new Error("无法确认 FluxDown 插件工作区。本地登录未更改，请重启推流服务后重试。");
+}
+
+async function moveFile(source, target) {
+  try {
+    await rename(source, target);
+    return;
+  } catch {
+    // Cross-volume moves fall back to write-temp + rename.
+  }
+  const bytes = await readFile(source);
+  const temp = `${target}.${Date.now().toString(36)}.tmp`;
+  try {
+    await writeFile(temp, bytes);
+    await rename(temp, target);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
+  await unlink(source);
+}
+
+async function migrateLegacyState(dirs, stateDir) {
+  await mkdir(stateDir, { recursive: true });
+  let archived = false;
+  const account = join(stateDir, ACCOUNT_FILE);
+  for (const [index, dir] of [...new Set(dirs)].entries()) {
+    const legacyAccount = join(dir, ACCOUNT_FILE);
+    const archive = join(stateDir, "migration-archive", `legacy-${index + 1}`);
+    // Do not combine a different account's DC keys or peer index with the live session.
+    const otherSession = await exists(legacyAccount) && await exists(account) &&
+      await readFile(legacyAccount, "utf8") !== await readFile(account, "utf8");
+    for (const name of STATE_FILES) {
+      const legacy = join(dir, name);
+      if (!(await exists(legacy))) continue;
+      const target = join(stateDir, name);
+      if (!otherSession && !(await exists(target))) {
+        await moveFile(legacy, target);
+        continue;
+      }
+      if (!otherSession && await readFile(legacy, "utf8") === await readFile(target, "utf8")) {
+        await unlink(legacy);
+        continue;
+      }
+      await mkdir(archive, { recursive: true });
+      const backup = join(archive, name);
+      if (!(await exists(backup))) await moveFile(legacy, backup);
+      else if (await readFile(legacy, "utf8") === await readFile(backup, "utf8")) await unlink(legacy);
+      else throw new Error("旧版状态与工作区中的备份冲突，原文件已保留。");
+      archived = true;
+    }
+  }
+  return archived;
+}
+
 function qrCode(matrix) {
   const rows = matrix.trim().split("\n");
   const unit = 5;
@@ -206,6 +319,7 @@ export default class TelegramRelayView extends View {
     this.child = null;
     this.generation = 0;
     this.transfers = new Map();
+    this.batchRoute = null;
     this.accountAction = "";
     this.confirmReset = false;
     this.signedIn = null;
@@ -223,9 +337,13 @@ export default class TelegramRelayView extends View {
     this.links = new Map();
     this.route = "按 web.telegram.org 的规则选择";
     this.syncing = false;
+    this.leaseMayBeActive = false;
     this.jobs = new Map();
+    this.historyPage = 0;
     this.logs = [];
     this.cacheDir = "";
+    this.saveDir = "";
+    this.stateDir = "";
     this.cachePathField = InputState.new({ placeholder: "读取中…" });
     this.cachePathField.on("change", (_, cx) => {
       if (this.cachePathField.value() !== this.cacheDir) {
@@ -249,6 +367,10 @@ export default class TelegramRelayView extends View {
       let changed = false;
       for (const job of this.transfers.values()) {
         if (job.sampleAt && sampleSpeed(job, now)) changed = true;
+        if (job.progressDirty) {
+          job.progressDirty = false;
+          changed = true;
+        }
         if (job.retryAt) {
           const seconds = Math.max(0, Math.ceil((job.retryAt - now) / 1000));
           if (job.waitSeconds !== seconds) changed = true;
@@ -266,7 +388,7 @@ export default class TelegramRelayView extends View {
         if (now >= this.nextPathRefresh) void this.refreshCache();
         else if (this.nextCacheRefresh === 0 || (this.transfers.size && now >= this.nextCacheRefresh)) this.requestCache(false);
       }
-      void this.reportState();
+      if (this.status === "running" || this.leaseMayBeActive) void this.reportState();
     });
   }
 
@@ -309,25 +431,35 @@ export default class TelegramRelayView extends View {
 
   send(command) {
     if (command.action === "cancel") this.nextCacheRefresh = 0;
-    this.child.write(JSON.stringify(command) + "\n");
+    if (!this.child || this.child.killed) return;
+    try {
+      this.child.write(JSON.stringify(command) + "\n");
+    } catch {
+      // Broken pipe before exit event; child.on("exit") reports the failure.
+    }
   }
 
   forget(id) {
     this.transfers.delete(id);
+    if (!this.transfers.size) this.batchRoute = null;
     this.links.get(id)?.release();
     this.links.delete(id);
   }
 
   async reportState() {
-    if (this.syncing) return;
+    const port = this.status === "running" ? this.port : 0;
+    if (this.syncing || (!port && !this.leaseMayBeActive)) return;
     this.syncing = true;
     const gen = this.generation;
     const child = this.child;
+    // Even if the reply is lost, the coordinator may have received the lease.
+    if (port) this.leaseMayBeActive = true;
     try {
       const running = Array.from(this.transfers, ([id, job]) => ({ id, written: job.written }));
       const result = await invoke("syncReceiver", {
-        port: this.status === "running" ? this.port : 0, running, available: !this.accountAction,
+        port, running, available: !this.accountAction,
       });
+      if (!port && result && !result.error) this.leaseMayBeActive = false;
       if (gen !== this.generation || child !== this.child) return;
       let changed = false;
       this.syncLost = false;
@@ -359,7 +491,7 @@ export default class TelegramRelayView extends View {
       }
       for (const job of result.start) {
         const previous = this.jobs.get(job.id);
-        if (previous?.busy || previous?.phase === "discard") continue;
+        if (previous?.busy) continue;
         const transfer = { id: job.id, written: 0, size: 0, speed: 0, sampleAt: 0, fileName: jobLabel(job), phase: "preparing" };
         this.transfers.set(job.id, transfer);
         this.jobs.delete(job.id);
@@ -369,7 +501,7 @@ export default class TelegramRelayView extends View {
       }
       for (const [id, job] of this.jobs) {
         if (this.jobs.size <= 10) break;
-        if (!job.busy && !job.confirm && ["complete", "discard"].includes(job.phase)) {
+        if (!this.transfers.has(id) && !job.busy && !job.confirm && ["complete", "discard"].includes(job.phase)) {
           this.jobs.delete(id);
           changed = true;
         }
@@ -391,9 +523,11 @@ export default class TelegramRelayView extends View {
   reset() {
     for (const id of this.transfers.keys()) this.forget(id);
     this.jobs.clear();
+    this.historyPage = 0;
     this.clearPrompt();
     this.settingsRequest++;
     this.cacheDir = "";
+    this.saveDir = "";
     this.cachePathField.set_value("");
     this.cacheStats = null;
     this.cacheBusy = false;
@@ -428,12 +562,14 @@ export default class TelegramRelayView extends View {
     try {
       const settings = await downloadSettings();
       if (request === this.settingsRequest) {
+        this.saveDir = settings.saveDir;
         this.cacheDir = join(settings.saveDir, ".fluxdown-telegram-cache");
         this.cachePathField.set_value(this.cacheDir);
       }
       return settings;
     } catch (error) {
       if (request === this.settingsRequest) {
+        this.saveDir = "";
         this.cacheDir = String(error.message || error);
         this.cachePathField.set_value(this.cacheDir);
       }
@@ -444,7 +580,7 @@ export default class TelegramRelayView extends View {
   requestCache(clear) {
     if (this.status !== "running" || this.cacheBusy) return;
     try {
-      this.send({ action: "cache", id: "cache", clear });
+      this.send({ action: "cache", id: "cache", clear, ...(this.saveDir ? { save_dir: this.saveDir } : {}) });
       this.nextCacheRefresh = Date.now() + 3000;
       this.cacheBusy = clear;
     } catch {
@@ -455,22 +591,32 @@ export default class TelegramRelayView extends View {
 
   async refreshCache() {
     const previous = this.cacheDir;
-    this.requestCache(false);
+    const gen = this.generation;
     // readSettings also puts directory errors inline, without interrupting login.
     try { await this.readSettings(); } catch { /* displayed in cacheDir */ }
+    if (gen !== this.generation) return;
+    this.requestCache(false);
     if (this.cacheDir !== previous) this.cx.notify();
+  }
+
+  downloadRoute() {
+    if (!this.batchRoute) {
+      const pending = proxyRoute().catch(error => {
+        if (this.batchRoute === pending) this.batchRoute = null;
+        throw error;
+      });
+      // Keep the promise, even after it resolves, until the last transfer leaves.
+      this.batchRoute = pending;
+    }
+    return this.batchRoute;
   }
 
   async submit(command) {
     const gen = this.generation;
     const transfer = this.transfers.get(command.id);
-    let routeFailed = false;
-    const routePromise = call("daemon.config.proxyRoute", { url: "https://web.telegram.org/" }).catch(() => {
-      routeFailed = true;
-      return null;
-    });
+    const isDownload = command.action === "download";
     try {
-      if (command.action === "download") {
+      if (isDownload) {
         const settings = await this.readSettings();
         if (this.transfers.get(command.id) !== transfer || transfer.busy) return;
         transfer.segments = settings.segments;
@@ -478,12 +624,12 @@ export default class TelegramRelayView extends View {
         command.save_dir = settings.saveDir;
         if (settings.fallback) this.appendLog("无法读取桌面下载线程设置，本次使用自动模式。");
       }
-      const route = await routePromise;
-      if (routeFailed) throw new Error("无法读取代理规则，请检查 FluxDown 版本和桌面连接。");
       if (gen !== this.generation || this.status !== "running" ||
           (transfer && (this.transfers.get(command.id) !== transfer || transfer.busy))) return;
       this.route = "无法确定出口";
-      const selected = resolveRoute(route);
+      const selected = await (isDownload ? this.downloadRoute() : proxyRoute());
+      if (gen !== this.generation || this.status !== "running" ||
+          (transfer && (this.transfers.get(command.id) !== transfer || transfer.busy))) return;
       this.route = selected.type === "direct" ? "直连（按桌面规则）" : `${selected.type.toUpperCase()} · ${selected.addr}:${selected.port}`;
       this.send({ ...command, route: selected });
     } catch (error) {
@@ -514,7 +660,9 @@ export default class TelegramRelayView extends View {
       this.cacheStats = msg.stats;
       if (msg.cleared) {
         this.cacheBusy = false;
-        this.cleanupResult = msg.stats.removed ? `已清理 ${formatBytes(msg.stats.removed)} 缓存。` : "没有可清理的缓存。";
+        this.cleanupResult = msg.stats.removedFiles
+          ? `已清理 ${msg.stats.removedFiles} 个缓存文件（${formatBytes(msg.stats.removed)}）。`
+          : "没有可清理的缓存。";
       }
       return;
     }
@@ -542,6 +690,10 @@ export default class TelegramRelayView extends View {
       }
       return;
     }
+    if (msg.expired) {
+      this.signedIn = false;
+      this.accountStatus = message || "登录已失效，请重新登录。";
+    }
     const job = this.transfers.get(id);
     if (type === "cancelled") this.nextCacheRefresh = 0;
     if (!job || type === "cancelled") return false;
@@ -564,7 +716,8 @@ export default class TelegramRelayView extends View {
       job.written = msg.written;
       // A resumed transfer's first report includes bytes already on disk.
       if (!job.sampleAt) sampleSpeed(job, Date.now());
-      return;
+      job.progressDirty = true;
+      return false;
     }
     if (type === "ready") {
       job.retryAt = 0;
@@ -660,14 +813,27 @@ export default class TelegramRelayView extends View {
         this.workDir = process.dataDir ? join(process.dataDir, "telegram-relay") : join(homedir(), ".fluxdown-telegram-relay");
         await mkdir(this.workDir, { recursive: true });
         if (gen !== this.generation) return;
-        let command;
+        let command, stateDir;
         try {
-          command = await stageHelper(source, this.workDir);
+          [command, stateDir] = await Promise.all([
+            stageHelper(source, this.workDir),
+            resolveStateDir(source),
+          ]);
         } catch (error) {
           throw new Error(`无法准备内置 Rust 服务：${error.message || error}`);
         }
         if (gen !== this.generation) return;
-        const child = process.spawn(command, [], { cwd: this.workDir, stdin: "pipe", lines: true });
+        try {
+          const archived = await migrateLegacyState([
+            join(this.workDir, "state"), this.workDir, join(homedir(), ".fluxdown-telegram-relay"),
+          ], stateDir);
+          if (archived && gen === this.generation) this.appendLog("不同的旧版状态已备份到插件工作区，现有登录未覆盖。");
+        } catch (error) {
+          throw new Error(`无法迁移本地会话数据：${error.message || error}`);
+        }
+        if (gen !== this.generation) return;
+        this.stateDir = stateDir;
+        const child = process.spawn(command, ["--state-dir", stateDir], { cwd: this.workDir, stdin: "pipe", lines: true });
         this.child = child;
         child.on("stdout", (line, eventCx) => {
           if (child !== this.child) return;
@@ -823,7 +989,7 @@ export default class TelegramRelayView extends View {
     const actions = h_flex().items_center().justify_end().gap(8).flex_shrink_0();
     if (this.cleanupConfirm) {
       const clear = this.cleanupConfirm === "cache";
-      panel.child(label(clear ? "清理所有目录中未占用的续传缓存？失败任务重试时将重新下载。" :
+      panel.child(label(clear ? "清理未占用的续传缓存和超过 30 分钟的孤儿分块？失败任务重试时可能需要重新下载。" :
         "清除已完成、失败和已中止的推流记录？保留 FluxDown 任务、缓存和下载文件。").text_size(13));
       actions.child(button(colors, "cleanup-cancel", "取消").on_click(() => {
         this.cleanupConfirm = "";
@@ -849,7 +1015,7 @@ export default class TelegramRelayView extends View {
         this.cleanupConfirm = kind;
         this.cx.notify();
       };
-      actions.child(button(colors, "clear-cache", this.cacheBusy ? "清理中…" : "清理缓存", "secondary", this.cacheBusy || !stats?.reclaimable)
+      actions.child(button(colors, "clear-cache", this.cacheBusy ? "清理中…" : "清理缓存", "secondary", this.cacheBusy)
         .on_click(() => confirm("cache")))
         .child(button(colors, "clear-history", `清除已结束记录 (${ended})`, "secondary", this.cacheBusy || !ended)
           .on_click(() => confirm("history")));
@@ -1061,7 +1227,8 @@ export default class TelegramRelayView extends View {
     if (this.showDetails) {
       summary.child(this.infoRow(colors, "监听地址", listenText))
         .child(this.infoRow(colors, "当前运行时", this.runtime))
-        .child(this.infoRow(colors, "数据目录", this.workDir || "准备中…"));
+        .child(this.infoRow(colors, "数据目录", this.workDir || "准备中…"))
+        .child(this.infoRow(colors, "状态目录", this.stateDir || "准备中…"));
     }
     const checking = this.accountAction === "login" || this.accountAction === "check";
     const accountButtons = h_flex().flex_wrap().gap(8)
@@ -1146,8 +1313,33 @@ export default class TelegramRelayView extends View {
         .child(label("暂无推流任务").font_weight(600))
         .child(label("在 Telegram 网页点击媒体下载按钮，任务会显示在这里。").text_size(13).text_color(colors.muted_foreground)));
     } else {
+      const otherCount = this.jobs.size - this.transfers.size;
+      const pages = Math.max(1, Math.ceil(otherCount / HISTORY_PAGE_SIZE));
+      const page = Math.min(this.historyPage, pages - 1);
+      this.historyPage = page;
+      if (pages > 1) {
+        const changePage = offset => {
+          this.historyPage = page + offset;
+          this.cx.notify();
+        };
+        jobsCard.child(h_flex().w_full().flex_wrap().items_center().gap(8).px(12).py(6)
+          .border_t_1().border_color(colors.border)
+          .child(label(`其他任务 · 第 ${page + 1} / ${pages} 页`).text_size(12)
+            .text_color(colors.muted_foreground).flex_1())
+          .child(button(colors, "jobs-newer", "上一页", "ghost", page === 0).on_click(() => changePage(-1)))
+          .child(button(colors, "jobs-older", "下一页", "ghost", page === pages - 1).on_click(() => changePage(1))));
+      }
       if (!narrow) jobsCard.child(this.jobHeader(colors));
-      for (const job of Array.from(this.jobs.values()).reverse()) {
+      const ordered = Array.from(this.jobs.values());
+      const start = page * HISTORY_PAGE_SIZE;
+      const end = start + HISTORY_PAGE_SIZE;
+      let index = 0;
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        const job = ordered[i];
+        if (!this.transfers.has(job.id)) {
+          const position = index++;
+          if (position < start || position >= end) continue;
+        }
         jobsCard.child(this.renderJobRow(colors, job, narrow));
       }
     }
@@ -1161,7 +1353,17 @@ export default class TelegramRelayView extends View {
       .border_1()
       .border_color(colors.border)
       .rounded(8)
-      .child(label("运行日志").font_weight(600));
+      .child(h_flex().w_full().flex_wrap().items_center().justify_between().gap(8)
+        .child(label("运行日志").font_weight(600))
+        .child(button(colors, "copy-logs", "复制日志", "ghost", !this.logs.length).on_click((_, eventCx) => {
+          try {
+            eventCx.write_to_clipboard(this.logs.join("\n"));
+          } catch (error) {
+            toast("error", `无法复制日志：${error.message || error}`);
+            return;
+          }
+          toast("success", "已复制运行日志");
+        })));
     for (const line of this.logs) {
       logsCard.child(label(line).text_color(colors.muted_foreground).text_size(12));
     }

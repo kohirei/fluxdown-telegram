@@ -12,7 +12,7 @@ mod relay;
 use account::{Connection, DownloadSlot};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use lookup::{Locator, PeerIndex};
+use lookup::{Locator, PEER_CACHE, PeerIndex};
 use pacing::WaitBudget;
 use proxy::Route;
 use relay::Relay;
@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    sync::{SemaphorePermit, mpsc},
+    sync::{OwnedSemaphorePermit, mpsc},
     task::JoinSet,
     time::{Instant, timeout},
 };
@@ -54,6 +54,8 @@ enum Action {
     Reset,
     Cache {
         clear: bool,
+        #[serde(default)]
+        save_dir: Option<PathBuf>,
     },
     Download {
         route: Route,
@@ -84,8 +86,11 @@ enum Answer {
 type Inbox = mpsc::Receiver<Answer>;
 
 const MAX_TRANSIENT_RETRIES: u32 = 5;
-const PEER_CACHE: &str = "peer-cache.json";
 const CHUNK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+// Once sent, an MTProto getFile cannot be retracted by dropping its receiver.
+// Keep the slot permit held until the response actually arrives (or this hard
+// cap), so hedge losers and timeouts never oversubscribe a connection.
+const CHUNK_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 // A hedge is opportunistic: never queue duplicates behind real work.
 const CHUNK_HEDGE_DELAY: Duration = Duration::from_millis(2200);
 
@@ -149,12 +154,38 @@ fn pick_slot(slots: &[DownloadSlot], start: usize, avoid: Option<usize>) -> usiz
         .expect("at least one candidate download connection")
 }
 
-async fn with_slot<Fut: Future>(
+type ChunkResult = std::result::Result<Option<Vec<u8>>, grammers_client::InvocationError>;
+
+// The network future and its permit live in a detached task so that dropping
+// the caller's receiver (hedge winner, stream replan, abort, or timeout) never
+// frees capacity while the server is still sending the 512 KiB body.
+fn run_attempt<Fut>(
     slot: usize,
-    _permit: SemaphorePermit<'_>,
+    permit: OwnedSemaphorePermit,
     fut: Fut,
-) -> (usize, Fut::Output) {
-    (slot, fut.await)
+) -> impl Future<Output = (usize, Result<ChunkResult, tokio::time::error::Elapsed>)>
+where
+    Fut: Future<Output = ChunkResult> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel::<ChunkResult>();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = timeout(CHUNK_DRAIN_TIMEOUT, async move {
+            let result = fut.await;
+            let _ = tx.send(result);
+        })
+        .await;
+    });
+    async move {
+        let result = timeout(CHUNK_ATTEMPT_TIMEOUT, rx).await.map(|received| {
+            received.unwrap_or_else(|_| {
+                Err(grammers_client::InvocationError::Dropped(
+                    "分块请求任务异常结束".into(),
+                ))
+            })
+        });
+        (slot, result)
+    }
 }
 
 async fn fetch_chunk<F, Fut>(
@@ -167,7 +198,7 @@ async fn fetch_chunk<F, Fut>(
 ) -> Result<Option<Vec<u8>>>
 where
     F: FnMut(usize) -> Fut,
-    Fut: Future<Output = std::result::Result<Option<Vec<u8>>, grammers_client::InvocationError>>,
+    Fut: Future<Output = ChunkResult> + Send + 'static,
 {
     let mut transient = 0u32;
     let mut waits = WaitBudget::default();
@@ -179,7 +210,7 @@ where
             waits.wait(id, until, Duration::ZERO).await?;
             continue;
         }
-        let permit = slots[base].capacity.acquire().await?;
+        let permit = slots[base].capacity.clone().acquire_owned().await?;
         // A previous holder may have received a wait while we were queued.
         if slots[base].cooldown.until(Instant::now()).is_some() {
             continue;
@@ -190,8 +221,7 @@ where
             hedge_delay
         };
         let mut pending = FuturesUnordered::new();
-        let base_fut = timeout(CHUNK_ATTEMPT_TIMEOUT, next(base));
-        pending.push(with_slot(base, permit, base_fut));
+        pending.push(run_attempt(base, permit, next(base)));
         let mut can_hedge = slots.len() > 1;
         let hedge = tokio::time::sleep(delay);
         tokio::pin!(hedge);
@@ -250,10 +280,9 @@ where
                     can_hedge = false;
                     let slot = pick_slot(slots, base + 1, Some(base));
                     if slots[slot].cooldown.until(Instant::now()).is_none()
-                        && let Ok(permit) = slots[slot].capacity.try_acquire()
+                        && let Ok(permit) = slots[slot].capacity.clone().try_acquire_owned()
                     {
-                        let fut = timeout(CHUNK_ATTEMPT_TIMEOUT, next(slot));
-                        pending.push(with_slot(slot, permit, fut));
+                        pending.push(run_attempt(slot, permit, next(slot)));
                     }
                 }
             }
@@ -409,8 +438,29 @@ fn failure(id: &str, error: anyhow::Error) {
     );
 }
 
+fn parse_state_dir(args: &[String]) -> Option<PathBuf> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--state-dir" {
+            if let Some(value) = iter.next()
+                && !value.is_empty()
+                && !value.starts_with("--")
+            {
+                return Some(PathBuf::from(value));
+            }
+            return None;
+        }
+    }
+    None
+}
+
 async fn run() -> Result<()> {
-    let relay = Relay::start(Path::new("tmp"), Path::new(".")).await?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let state_dir = parse_state_dir(&args).unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&state_dir).context("无法创建插件状态目录。")?;
+    account::set_state_dir(state_dir.clone());
+    let peer_cache_path = account::state_file(PEER_CACHE);
+    let relay = Relay::start(Path::new("tmp"), &state_dir).await?;
     println!(
         "{}",
         json!({"type":"listening", "port":relay.port(), "saved":account::saved()})
@@ -420,7 +470,7 @@ async fn run() -> Result<()> {
     let mut running = HashMap::<String, (mpsc::Sender<Answer>, tokio::task::AbortHandle)>::new();
     let mut cancelling = HashMap::<_, String>::new();
     let mut current: Option<Arc<Connection>> = None;
-    let mut index = Arc::new(PeerIndex::load(Path::new(PEER_CACHE)));
+    let mut index = Arc::new(PeerIndex::load(&peer_cache_path));
     loop {
         let line = tokio::select! {
             biased;
@@ -443,7 +493,7 @@ async fn run() -> Result<()> {
                         Err(err) => failure(&id, err),
                     }
                 }
-                index.save(Path::new(PEER_CACHE));
+                index.save(&peer_cache_path);
                 continue;
             }
             line = input.next_line() => line?,
@@ -452,8 +502,16 @@ async fn run() -> Result<()> {
         let Ok(Command { id, action }) = serde_json::from_str(&line) else {
             bail!("invalid command")
         };
-        if let Action::Cache { clear } = action {
-            let stats = relay.cache_stats(clear);
+        if let Action::Cache { clear, save_dir } = action {
+            if let Some(save_dir) = save_dir {
+                relay.register_cache_root(&save_dir);
+            }
+            let stats = if clear {
+                let relay = relay.clone();
+                tokio::task::spawn_blocking(move || relay.cache_stats(true)).await?
+            } else {
+                relay.cache_stats(false)
+            };
             println!(
                 "{}",
                 json!({"type":"cache", "cleared":clear, "stats":stats})
@@ -486,17 +544,16 @@ async fn run() -> Result<()> {
             let _ = tx.try_send(answer);
             continue;
         }
-        if running.is_empty()
-            && matches!(
-                action,
-                Action::Login { .. } | Action::Logout { .. } | Action::Reset
-            )
-        {
+        if running.is_empty() && matches!(action, Action::Logout { .. } | Action::Reset) {
+            current = None;
+            account::invalidate_account_files();
             index = Arc::new(PeerIndex::default());
             relay.clear_partials();
-            account::clear_pool_cache();
-            let _ = std::fs::remove_file(PEER_CACHE);
+        } else if running.is_empty() && matches!(action, Action::Login { .. }) {
+            // Drop the cached in-memory connection so a replacement login cannot
+            // leave the old session active, but keep saved files until replaced.
             current = None;
+            index = Arc::new(PeerIndex::load(&peer_cache_path));
         }
         let (tx, inbox) = mpsc::channel(1);
         let task_id = id.clone();
@@ -593,7 +650,10 @@ async fn run() -> Result<()> {
                     .await
                     .context("登录超时，请重试。")
                     .and_then(|r| r);
-                (task_id, result, None)
+                match result {
+                    Ok(connection) => (task_id, Ok(()), Some(Arc::new(connection))),
+                    Err(error) => (task_id, Err(error), None),
+                }
             }),
             Action::Logout { route } if running.is_empty() => tasks.spawn(async move {
                 let result = timeout(Duration::from_secs(45), account::logout(route))
@@ -666,6 +726,26 @@ fn main() {
 mod tests {
     use super::*;
     use grammers_client::{InvocationError, sender::RpcError};
+
+    #[test]
+    fn state_dir_argument_parsing_is_strict_and_optional() {
+        let parse = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            parse_state_dir(&owned)
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--state-dir", r"C:\state dir"]),
+            Some(PathBuf::from(r"C:\state dir"))
+        );
+        assert_eq!(
+            parse(&["--other", "x", "--state-dir", "/tmp/state"]),
+            Some(PathBuf::from("/tmp/state"))
+        );
+        assert_eq!(parse(&["--state-dir"]), None);
+        assert_eq!(parse(&["--state-dir", "--flag"]), None);
+        assert_eq!(parse(&["--state-dir", ""]), None);
+    }
 
     fn rpc(code: i32, name: &str, value: Option<u32>) -> InvocationError {
         InvocationError::Rpc(RpcError {
@@ -802,7 +882,7 @@ mod tests {
         });
         assert!(timeout(Duration::from_secs(1), pending).await.is_err());
         assert_eq!(slots[0].capacity.available_permits(), free);
-        let bytes = fetch_chunk("test", 0, 1, &slots, CHUNK_HEDGE_DELAY, |_| async {
+        let bytes = fetch_chunk("test", 0, 1, &slots, CHUNK_HEDGE_DELAY, |_| async move {
             assert!(start.elapsed() >= Duration::from_secs(30));
             Ok(Some(vec![9]))
         })
@@ -867,6 +947,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(400));
         assert!(slots[0].slow.load(Ordering::Relaxed) >= 1);
         assert_eq!(slots[1].slow.load(Ordering::Relaxed), 0);
+        // The slow base request still runs on the wire until 500ms, so its
+        // permit remains held until the detached drain finishes it.
+        assert_eq!(slots[0].capacity.available_permits(), capacity - 1);
+        assert_eq!(slots[1].capacity.available_permits(), capacity);
+        tokio::time::sleep(Duration::from_millis(550)).await;
         assert!(
             slots
                 .iter()
@@ -910,6 +995,63 @@ mod tests {
         )
         .await?;
         assert_eq!(bytes, Some(vec![42]));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedge_loser_keeps_its_permit_until_the_request_finishes() -> Result<()> {
+        let slots = [DownloadSlot::default(), DownloadSlot::default()];
+        let capacity = slots[0].capacity.available_permits();
+        let bytes = fetch_chunk(
+            "test",
+            0,
+            3,
+            &slots,
+            Duration::from_millis(20),
+            |slot| async move {
+                if slot == 0 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(Some(vec![1, 2, 3]))
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    Ok(Some(vec![3, 2, 1]))
+                }
+            },
+        )
+        .await?;
+        assert_eq!(bytes, Some(vec![3, 2, 1]));
+        // Winner returned at t≈60ms while slot 0's request still runs until t=5s.
+        assert_eq!(slots[0].capacity.available_permits(), capacity - 1);
+        assert_eq!(slots[1].capacity.available_permits(), capacity);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(slots[0].capacity.available_permits(), capacity);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_attempt_keeps_its_permit_until_response_arrives() -> Result<()> {
+        let slots = [DownloadSlot::default()];
+        let capacity = slots[0].capacity.available_permits();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let bytes = fetch_chunk("test", 0, 1, &slots, CHUNK_HEDGE_DELAY, |_| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    Ok(Some(vec![7]))
+                } else {
+                    Ok(Some(vec![9]))
+                }
+            }
+        })
+        .await?;
+        assert_eq!(bytes, Some(vec![9]));
+        // First attempt timed out at t=10s and retry finished at t≈10.25s; the
+        // first request is still arriving on the wire until t=15s.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(slots[0].capacity.available_permits(), capacity - 1);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(slots[0].capacity.available_permits(), capacity);
         Ok(())
     }
 }
